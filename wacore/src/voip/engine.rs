@@ -1861,6 +1861,7 @@ impl CallEngine {
             .ok_or(GroupMediaError::Pipeline)?
             .registry
             .apply_raw_epoch(transaction_id, raw_epoch)?;
+        log::info!("voip group: a key for word {transaction_id}: {result:?}");
         self.sync_group_epoch()?;
         Ok(result)
     }
@@ -1945,6 +1946,25 @@ impl CallEngine {
                 || refresh.endpoint_xor != self.endpoint_xor
                 || refresh.integrity_key != self.integrity_key
         });
+        if let Some(group) = self.group.as_ref() {
+            log::info!(
+                "voip group: places {:?}, changed: {subscriptions_changed}; the relay's address \
+                 changed: {}, its token: {}, its key: {}; media under the key of word {:?}, asked \
+                 for {:?}",
+                group.registry.active_pids(),
+                relay_refresh
+                    .as_ref()
+                    .is_some_and(|refresh| refresh.relay_addr != self.relay_addr),
+                relay_refresh
+                    .as_ref()
+                    .is_some_and(|refresh| refresh.relay_token != self.relay_token),
+                relay_refresh
+                    .as_ref()
+                    .is_some_and(|refresh| refresh.integrity_key != self.integrity_key),
+                group.local_epoch_transaction,
+                group.required_epoch_transaction,
+            );
+        }
         if !relay_material_changed && !subscriptions_changed {
             return Ok(());
         }
@@ -2050,6 +2070,7 @@ impl CallEngine {
         media.call_key.zeroize();
         media.call_key.clear();
         media.call_key.extend_from_slice(&epoch);
+        log::info!("voip group: our media goes under the key of word {transaction_id} now");
         group.local_epoch_transaction = Some(transaction_id);
         group.direct_fallback_active = false;
         // The roster arrives before its authenticated epoch during normal startup. Installing that
@@ -3441,6 +3462,12 @@ impl CallEngine {
         if self.allocate_pending && matches_allocation && stun::is_allocate_or_binding_success(pkt)
         {
             let was_allocated = self.allocated;
+            if self.group.is_some() {
+                log::info!(
+                    "voip group: the relay took our places, anew: {}",
+                    !was_allocated
+                );
+            }
             self.allocate_pending = false;
             self.allocated = true;
             self.allocate_deadline = NEVER;
