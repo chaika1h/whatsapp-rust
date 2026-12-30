@@ -69,12 +69,6 @@ pub use crate::voip_control::media_stats::NEVER;
 /// Relay consent-freshness cadence: re-send the STUN allocate + a WA ping every second. The relay
 /// drops the client after ~4s without traffic, which is what makes the peer reconnect/terminate.
 const KEEPALIVE_MS: Millis = 1000;
-/// How long after the roster's PIDs changed each keepalive carries the subscriptions under a
-/// transaction id of its own. The roster names a participant before that participant's own Allocate
-/// has reached the relay, which forwards nothing to a PID it does not know yet, and a repeated
-/// transaction id is a retransmission it need not process again: the newcomer would get none of
-/// our media until the next roster change.
-const RESUBSCRIBE_MS: Millis = 15_000;
 /// How long our media waits for the key that follows a newcomer. Whoever comes in never had the
 /// key before it, and what they get of us under that one is the first they get of us at all. With
 /// no newer key by then the media goes on under the one there is.
@@ -82,6 +76,8 @@ const NEWCOMER_KEY_MS: Millis = 4_000;
 /// How long our media waits once that key is here: whoever made it sends it to the newcomer as
 /// well, whose phone, still connecting, may have it later than we do.
 const NEWCOMER_SETTLES_MS: Millis = 1_000;
+/// How long after a new connection to the relay couldn't be made it is tried once more.
+const RELAY_REFRESH_AGAIN_MS: Millis = 3_000;
 
 /// What our media waits for since somebody came into the group.
 #[derive(Clone, Copy)]
@@ -1271,13 +1267,15 @@ pub struct CallEngine {
     /// The current Allocate transaction still requires a matching success or error response.
     /// Subscription-only refreshes keep `allocated` true so established media remains live.
     allocate_pending: bool,
-    /// Until when a keepalive renews the group's subscriptions instead of repeating the last
-    /// Allocate; see [`RESUBSCRIBE_MS`].
-    resubscribe_until: Millis,
     /// See [`NEWCOMER_KEY_MS`] and [`NEWCOMER_SETTLES_MS`].
     newcomer_key: Option<NewcomerKey>,
     /// What went out and came in of a group's media since the log last said so.
     group_tally: GroupTally,
+    /// The connection asked for replaces a working one to the same relay: without it the call
+    /// goes on over that one.
+    relay_refreshing: bool,
+    /// When it is asked for once more, after it couldn't be made.
+    relay_refresh_again: Option<Millis>,
     allocated: bool,
     /// Whether the peer has picked up. The watchdog needs this AND [`Self::allocated`], in whichever
     /// order they arrive: inbound media cannot flow before the relay answers our allocate, so arming
@@ -1463,9 +1461,10 @@ impl CallEngine {
             rtcp_wallclock_origin_ms: 0,
             allocate_deadline: 0,
             allocate_pending: false,
-            resubscribe_until: 0,
             newcomer_key: None,
             group_tally: GroupTally::default(),
+            relay_refreshing: false,
+            relay_refresh_again: None,
             allocated: false,
             peer_has_answered: false,
             answer_recv_keys_installed: false,
@@ -1967,6 +1966,42 @@ impl CallEngine {
         Some((transaction_id, Bytes::from(allocate)))
     }
 
+    /// Connect to the group's relay anew. It sends a newcomer nothing of ours over a connection
+    /// that is older than they are, whatever is subscribed over it since; over one made after
+    /// they came it does, as after a change of its address.
+    fn refresh_group_relay(&mut self) {
+        // One it hasn't answered yet is being set up as it is.
+        if !self.started || !self.allocated || self.allocate_pending {
+            return;
+        }
+        let Some((transaction_id, allocate)) = self.group_allocate() else {
+            return;
+        };
+        log::info!("voip group: connecting to the relay anew for a newcomer");
+        self.relay_refreshing = true;
+        self.allocated = false;
+        self.allocate_pending = true;
+        // As for a change of its address: the answer is due once the connection is there.
+        self.allocate_deadline = NEVER;
+        self.allocate = allocate.clone();
+        self.allocate_transaction_id = Some(transaction_id);
+        self.outbox
+            .push_back(Output::ReconnectRelay(self.relay_addr));
+        self.outbox.push_back(Output::Transmit(allocate));
+    }
+
+    /// The new connection couldn't be made: the call goes on over the one there is, and it is
+    /// tried once more in a while.
+    pub(crate) fn relay_refresh_failed(&mut self, now: Millis, again: bool) {
+        self.relay_reconnected(now);
+        self.relay_refresh_again = again.then_some(now + RELAY_REFRESH_AGAIN_MS);
+    }
+
+    /// Whether the connection last asked for only replaces a working one; asked once.
+    pub(crate) fn take_relay_refresh(&mut self) -> bool {
+        std::mem::take(&mut self.relay_refreshing)
+    }
+
     fn commit_group_allocate(
         &mut self,
         now: Millis,
@@ -2025,14 +2060,12 @@ impl CallEngine {
             // relay response budget.
             self.allocate_deadline = NEVER;
         }
-        if subscriptions_changed {
-            self.resubscribe_until = now + RESUBSCRIBE_MS;
-        }
         let (transaction_id, allocate) = self.group_allocate().ok_or(GroupMediaError::Pipeline)?;
         self.allocate = allocate.clone();
         self.allocate_transaction_id = Some(transaction_id);
         if self.started {
             if let Some(relay_addr) = reconnect {
+                self.relay_refreshing = false;
                 self.outbox.push_back(Output::ReconnectRelay(relay_addr));
             }
             self.outbox.push_back(Output::Transmit(allocate));
@@ -2787,6 +2820,9 @@ impl CallEngine {
             return None;
         }
         let mut next = self.keepalive_deadline;
+        if let Some(at) = self.relay_refresh_again {
+            next = next.min(at);
+        }
         match self.newcomer_key {
             Some(NewcomerKey::Awaited(_, at) | NewcomerKey::Settling(at)) => next = next.min(at),
             Some(NewcomerKey::Installed) => next = 0,
@@ -2876,24 +2912,21 @@ impl CallEngine {
                 self.newcomer_key = None;
                 // A new key asked for one already: again only when that one was left out.
                 self.announce_video_keyframe();
+                self.refresh_group_relay();
                 self.announce_audio_rtcp_session();
             }
             _ => {}
+        }
+        if self.relay_refresh_again.take_if(|at| now >= *at).is_some() {
+            self.refresh_group_relay();
         }
         if self.started && self.group.is_some() {
             self.group_tally.say(now);
         }
         if self.started && now >= self.keepalive_deadline {
             // Re-send the same allocate (consent freshness) plus a fresh-id WA ping.
-            // One still unanswered is repeated as it is, so that its answer is known for it. The
-            // others' answers are nobody's: a refusal of one must not end a working call.
-            let renewed = if now < self.resubscribe_until && !self.allocate_pending {
-                self.group_allocate().map(|(_, allocate)| allocate)
-            } else {
-                None
-            };
-            let allocate = renewed.unwrap_or_else(|| self.allocate.clone());
-            self.outbox.push_back(Output::Transmit(allocate));
+            self.outbox
+                .push_back(Output::Transmit(self.allocate.clone()));
             let tx = self.tx_ids.next_tx_id();
             let ping = stun::build_whatsapp_ping(&tx);
             self.outbox
@@ -5830,63 +5863,6 @@ mod encoded_tests {
     }
 
     #[test]
-    fn a_newcomers_subscription_is_renewed_under_fresh_transaction_ids() {
-        let mut engine = group_engine();
-        engine.start(0, 1_700_000_000_000);
-        let answer = |engine: &mut CallEngine, now| {
-            let success = allocation_success(engine);
-            engine.handle_input(now, Input::RelayPacket(&success));
-        };
-        answer(&mut engine, 1);
-        let _ = drain(&mut engine);
-        let mut update = group_update();
-        update.transaction_id = 8;
-        let newcomer = Jid::new("15550003333", Server::Lid);
-        update.participants.push(GroupCallParticipant {
-            jid: newcomer.clone(),
-            pn: None,
-            state: Some("connected".to_string()),
-            participant_type: None,
-            error: None,
-            devices: vec![GroupCallDevice {
-                jid: newcomer,
-                platform: None,
-                pid: Some(9),
-                capability_version: None,
-                capability: Vec::new(),
-            }],
-        });
-        engine.apply_group_update(100, &update).expect("roster");
-        answer(&mut engine, 150);
-        let _ = drain(&mut engine);
-        let subscriptions = stun::create_wasm_group_receiver_subscriptions(
-            &engine.group.as_ref().unwrap().registry.active_pids(),
-        );
-        let mut allocates = |now| -> Vec<Vec<u8>> {
-            engine.handle_input(now, Input::Timeout);
-            drain(&mut engine)
-                .into_iter()
-                .filter_map(|output| match output {
-                    Output::Transmit(packet)
-                        if packet
-                            .windows(subscriptions.len())
-                            .any(|window| window == subscriptions) =>
-                    {
-                        Some(stun::stun_transaction_id(&packet).unwrap().to_vec())
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-        let soon = [allocates(2_000), allocates(4_000)].concat();
-        assert_eq!(soon.len(), 2);
-        assert_ne!(soon[0], soon[1], "each is one the relay has to look at");
-        let later = [allocates(20_000), allocates(22_000)].concat();
-        assert_eq!(later.len(), 2);
-        assert_eq!(later[0], later[1], "then the usual keepalive again");
-    }
-
-    #[test]
     fn a_newcomer_gets_none_of_our_media_under_the_key_before_theirs() {
         let sent = |engine: &mut CallEngine, now| {
             engine.handle_input(now, Input::EncodedAudio(&[0x11; 20]));
@@ -5948,6 +5924,73 @@ mod encoded_tests {
             engine.apply_group_update(9_000, &left).expect("roster");
             assert!(sent(&mut engine, 9_001));
         }
+    }
+
+    #[test]
+    fn a_newcomer_has_the_relay_connected_anew_once_their_key_settled() {
+        let mut engine = group_engine();
+        engine.start(0, 1_700_000_000_000);
+        engine.apply_group_raw_epoch(7, &[0x42; 32]).unwrap();
+        let success = allocation_success(&engine);
+        engine.handle_input(1, Input::RelayPacket(&success));
+        let _ = drain(&mut engine);
+        let mut update = group_update();
+        update.transaction_id = 8;
+        let newcomer = Jid::new("15550003333", Server::Lid);
+        update.participants.push(GroupCallParticipant {
+            jid: newcomer.clone(),
+            pn: None,
+            state: Some("connected".to_string()),
+            participant_type: None,
+            error: None,
+            devices: vec![GroupCallDevice {
+                jid: newcomer,
+                platform: None,
+                pid: Some(9),
+                capability_version: None,
+                capability: Vec::new(),
+            }],
+        });
+        engine.apply_group_update(100, &update).expect("roster");
+        let success = allocation_success(&engine);
+        engine.handle_input(110, Input::RelayPacket(&success));
+        engine.apply_group_raw_epoch(8, &[0x48; 32]).unwrap();
+        engine.handle_input(120, Input::Timeout);
+        let anew = |outputs: &[Output]| {
+            outputs
+                .iter()
+                .position(|output| matches!(output, Output::ReconnectRelay(_)))
+        };
+        assert_eq!(
+            anew(&drain(&mut engine)),
+            None,
+            "not before the key settled"
+        );
+
+        engine.handle_input(120 + NEWCOMER_SETTLES_MS, Input::Timeout);
+        let outputs = drain(&mut engine);
+        let at = anew(&outputs).expect("a new connection");
+        assert!(
+            outputs[at..]
+                .iter()
+                .any(|output| matches!(output, Output::Transmit(_))),
+            "with its Allocate after it"
+        );
+        assert!(engine.take_relay_refresh());
+        assert!(!engine.is_allocated());
+        engine.relay_reconnected(2_000);
+        let success = allocation_success(&engine);
+        engine.handle_input(2_100, Input::RelayPacket(&success));
+        assert!(engine.is_allocated());
+        let _ = drain(&mut engine);
+
+        // Once for each who comes in, and not for one who leaves.
+        engine.handle_input(4_000, Input::Timeout);
+        let mut left = group_update();
+        left.transaction_id = 9;
+        engine.apply_group_update(5_000, &left).expect("roster");
+        engine.handle_input(9_000, Input::Timeout);
+        assert_eq!(anew(&drain(&mut engine)), None);
     }
 
     #[test]
