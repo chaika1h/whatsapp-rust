@@ -75,6 +75,10 @@ const KEEPALIVE_MS: Millis = 1000;
 /// transaction id is a retransmission it need not process again: the newcomer would get none of
 /// our media until the next roster change.
 const RESUBSCRIBE_MS: Millis = 15_000;
+/// How long our media waits for the key that follows a newcomer. Whoever comes in never had the
+/// key before it, and what they get of us under that one is the first they get of us at all. With
+/// no newer key by then the media goes on under the one there is.
+const NEWCOMER_KEY_MS: Millis = 4_000;
 /// RTCP Sender-Report cadence. WhatsApp's `voip_settings` advertises `rtcp_interval_ms=1500`.
 pub(crate) const RTCP_MS: Millis = 1500;
 /// Shortest gap between two PLIs asking the peer for a keyframe.
@@ -1256,6 +1260,9 @@ pub struct CallEngine {
     /// Until when a keepalive renews the group's subscriptions instead of repeating the last
     /// Allocate; see [`RESUBSCRIBE_MS`].
     resubscribe_until: Millis,
+    /// The roster transaction whose key our media waits for since somebody came in, and until
+    /// when; see [`NEWCOMER_KEY_MS`].
+    newcomer_key: Option<(u32, Millis)>,
     allocated: bool,
     /// Whether the peer has picked up. The watchdog needs this AND [`Self::allocated`], in whichever
     /// order they arrive: inbound media cannot flow before the relay answers our allocate, so arming
@@ -1442,6 +1449,7 @@ impl CallEngine {
             allocate_deadline: 0,
             allocate_pending: false,
             resubscribe_until: 0,
+            newcomer_key: None,
             allocated: false,
             peer_has_answered: false,
             answer_recv_keys_installed: false,
@@ -1822,10 +1830,17 @@ impl CallEngine {
             let current_pids = group.registry.active_pids();
             let subscriptions_changed = current_pids != previous_pids;
             let current_devices = group.registry.active_device_ids();
-            let participant_added = update.media == "video"
-                && current_devices
-                    .iter()
-                    .any(|device| !previous_devices.contains(device));
+            let newcomer = current_devices
+                .iter()
+                .any(|device| !previous_devices.contains(device));
+            let participant_added = update.media == "video" && newcomer;
+            if newcomer
+                && group
+                    .local_epoch_transaction
+                    .is_none_or(|installed| installed < update.transaction_id)
+            {
+                self.newcomer_key = Some((update.transaction_id, now + NEWCOMER_KEY_MS));
+            }
             if update.media == "audio" {
                 self.disable_video();
                 self.purge_queued_video_outputs();
@@ -2073,6 +2088,8 @@ impl CallEngine {
         log::info!("voip group: our media goes under the key of word {transaction_id} now");
         group.local_epoch_transaction = Some(transaction_id);
         group.direct_fallback_active = false;
+        self.newcomer_key
+            .take_if(|(awaited, _)| transaction_id >= *awaited);
         // The roster arrives before its authenticated epoch during normal startup. Installing that
         // epoch creates the receiver pipelines, so refresh the allowlist at the same commit point.
         group.mixer.retain(group.registry.active_participant_ids());
@@ -2097,6 +2114,17 @@ impl CallEngine {
                     .is_some_and(|installed| installed >= required),
                 None => group.local_epoch_transaction.is_some() || group.direct_fallback_active,
             })
+    }
+
+    /// Whether somebody came in and the key they share with us isn't here yet: what is protected
+    /// by now is under one they never had.
+    pub(crate) fn awaits_newcomer_key(&self) -> bool {
+        self.newcomer_key.is_some()
+    }
+
+    /// Whether our media can go out: under a key that everybody in the group has.
+    fn group_media_may_leave(&self) -> bool {
+        self.group_epoch_ready() && !self.awaits_newcomer_key()
     }
 
     /// Whether the relay has acknowledged our allocate.
@@ -2395,7 +2423,7 @@ impl CallEngine {
         urgency: KeyframeUrgency,
         due_only: bool,
     ) -> bool {
-        if !self.group_epoch_ready() {
+        if !self.group_media_may_leave() {
             return false;
         }
         let Some(group) = self.group.as_mut() else {
@@ -2441,7 +2469,7 @@ impl CallEngine {
     }
 
     fn group_keyframe_deadline(&self) -> Option<Millis> {
-        if !self.group_epoch_ready()
+        if !self.group_media_may_leave()
             || !self
                 .media
                 .as_ref()
@@ -2732,6 +2760,9 @@ impl CallEngine {
             return None;
         }
         let mut next = self.keepalive_deadline;
+        if let Some((_, deadline)) = self.newcomer_key {
+            next = next.min(deadline);
+        }
         if let Some(deadline) = self.group_keyframe_deadline() {
             next = next.min(deadline);
         }
@@ -2799,6 +2830,15 @@ impl CallEngine {
             self.outbox
                 .push_back(Output::Event(CallEvent::RelayAllocateTimedOut));
             return;
+        }
+        if let Some((transaction, deadline)) = self.newcomer_key
+            && now >= deadline
+        {
+            log::info!("voip group: no key for word {transaction} came, our media goes on");
+            self.newcomer_key = None;
+            // The frames left out meanwhile are ones that later frames build on.
+            self.require_video_keyframe();
+            self.announce_audio_rtcp_session();
         }
         if self.started && now >= self.keepalive_deadline {
             // Re-send the same allocate (consent freshness) plus a fresh-id WA ping.
@@ -3131,7 +3171,7 @@ impl CallEngine {
     }
 
     fn announce_audio_rtcp_session(&mut self) {
-        if !self.group_epoch_ready() {
+        if !self.group_media_may_leave() {
             return;
         }
         let Some(m) = self.media.as_mut().filter(|m| !m.audio_rtcp_announced) else {
@@ -3151,7 +3191,7 @@ impl CallEngine {
     /// Audio and video share one wall-clock sample for lip sync, and each maps it to its own media
     /// clock at that same instant.
     fn emit_sender_reports(&mut self, monotonic_ms: Millis, wallclock_ms: u64) {
-        if !self.group_epoch_ready() {
+        if !self.group_media_may_leave() {
             return;
         }
         let group_reports = self.group.as_mut().map(|group| {
@@ -4588,7 +4628,7 @@ impl CallEngine {
     }
 
     fn on_mic(&mut self, pcm: &[i16]) {
-        if !self.group_epoch_ready() {
+        if !self.group_media_may_leave() {
             return;
         }
         let Some(m) = self.media.as_mut() else {
@@ -4694,7 +4734,7 @@ impl CallEngine {
     }
 
     fn on_encoded_audio(&mut self, payload: &[u8]) {
-        if !self.group_epoch_ready() {
+        if !self.group_media_may_leave() {
             return;
         }
         let Some(m) = self
@@ -4746,7 +4786,7 @@ impl CallEngine {
     }
 
     fn on_video(&mut self, au: &[u8], now: Millis, captured: Option<Millis>, orientation: u8) {
-        if !self.group_epoch_ready() {
+        if !self.group_media_may_leave() {
             // Everything here is discarded, an IDR included -- so a request the
             // application has already answered has to be made again once the
             // epoch installs, or the requirement outlives every request for it.
@@ -5742,6 +5782,63 @@ mod encoded_tests {
         let later = [allocates(20_000), allocates(22_000)].concat();
         assert_eq!(later.len(), 2);
         assert_eq!(later[0], later[1], "then the usual keepalive again");
+    }
+
+    #[test]
+    fn a_newcomer_gets_none_of_our_media_under_the_key_before_theirs() {
+        let sent = |engine: &mut CallEngine, now| {
+            engine.handle_input(now, Input::EncodedAudio(&[0x11; 20]));
+            drain(engine).iter().any(|output| {
+                matches!(output, Output::Transmit(packet) if parse_rtp_header(packet).is_some())
+            })
+        };
+        for key_comes in [true, false] {
+            let mut engine = group_engine();
+            engine.start(0, 1_700_000_000_000);
+            engine.apply_group_raw_epoch(7, &[0x42; 32]).unwrap();
+            assert!(sent(&mut engine, 1));
+
+            let mut update = group_update();
+            update.transaction_id = 8;
+            let newcomer = Jid::new("15550003333", Server::Lid);
+            update.participants.push(GroupCallParticipant {
+                jid: newcomer.clone(),
+                pn: None,
+                state: Some("connected".to_string()),
+                participant_type: None,
+                error: None,
+                devices: vec![GroupCallDevice {
+                    jid: newcomer,
+                    platform: None,
+                    pid: Some(9),
+                    capability_version: None,
+                    capability: Vec::new(),
+                }],
+            });
+            engine.apply_group_update(100, &update).expect("roster");
+            assert!(engine.awaits_newcomer_key());
+            assert!(!sent(&mut engine, 101), "not under the key they lack");
+            if key_comes {
+                engine.apply_group_raw_epoch(8, &[0x48; 32]).unwrap();
+                assert!(sent(&mut engine, 102), "at once under the one they have");
+            } else {
+                assert!(
+                    engine
+                        .poll_timeout()
+                        .is_some_and(|at| at <= 100 + NEWCOMER_KEY_MS)
+                );
+                engine.handle_input(100 + NEWCOMER_KEY_MS, Input::Timeout);
+                assert!(sent(&mut engine, 101 + NEWCOMER_KEY_MS), "nor for ever");
+            }
+
+            assert!(!engine.awaits_newcomer_key());
+
+            // The same people again, or one fewer: nothing to wait for.
+            let mut left = group_update();
+            left.transaction_id = 9;
+            engine.apply_group_update(9_000, &left).expect("roster");
+            assert!(sent(&mut engine, 9_001));
+        }
     }
 
     #[test]
@@ -10493,6 +10590,7 @@ mod tests {
         let (mut eng, epoch, local_audio_ssrc, local_video_ssrc) = group_allocated_engine();
         eng.apply_group_update(2, &group_update_with_other(8))
             .unwrap();
+        eng.apply_group_raw_epoch(8, &epoch).unwrap();
         (eng, epoch, local_audio_ssrc, local_video_ssrc)
     }
 
@@ -10777,6 +10875,7 @@ mod tests {
         second_device.pid = Some(3);
         update.participants[1].devices.push(second_device);
         eng.apply_group_update(2, &update).unwrap();
+        eng.apply_group_raw_epoch(8, &epoch).unwrap();
 
         let mut peer_audio = group_peer_audio(&epoch);
         eng.handle_input(
@@ -11105,6 +11204,8 @@ mod tests {
             other.devices[0].pid = Some(3);
             update.participants.push(other);
             eng.apply_group_update(300, &update).unwrap();
+            eng.apply_group_raw_epoch(update.transaction_id, &epoch)
+                .unwrap();
             let other_id = ssrc::format_e2e_srtp_participant_id(OTHER);
             let other_ssrc = ssrc::derive_video_participant_ssrc("CID", &other_id);
             let mut other = VideoPipeline::new(&VideoPipelineParams {

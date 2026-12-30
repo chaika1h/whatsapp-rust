@@ -1398,7 +1398,9 @@ async fn run_call_with_clock_and_wallclock(
                         let previous_epoch = eng.group_epoch_transaction();
                         let update_accepted = match eng.apply_group_update(now_ms(), &update) {
                             Ok(crate::voip::GroupRosterApply::Applied) => {
+                                // A newcomer never had the key the queued media is under.
                                 let epoch_advanced = update.rekey_requested
+                                    || eng.awaits_newcomer_key()
                                     || eng.group_epoch_transaction() != previous_epoch;
                                 let mut dropped = purge_group_transition_media(
                                     &mut send_queue,
