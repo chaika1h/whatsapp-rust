@@ -78,6 +78,31 @@ const NEWCOMER_KEY_MS: Millis = 4_000;
 const NEWCOMER_SETTLES_MS: Millis = 1_000;
 /// How long after a new connection to the relay couldn't be made it is tried once more.
 const RELAY_REFRESH_AGAIN_MS: Millis = 3_000;
+/// How long the others have to be heard over a new connection to the relay, and so much longer
+/// each time. As its address changes they go there as well, some after us, and over a connection
+/// older than theirs it sends us nothing of them. A muted phone still sends twice a second.
+const UNHEARD_MS: Millis = 2_000;
+/// So often at most it is connected to anew for that.
+const UNHEARD_TRIES: u8 = 3;
+
+/// Who is still to be heard since the relay's address changed, or somebody came in.
+struct Hearing {
+    unheard: HashSet<u32>,
+    /// Until when; none while the relay hasn't answered yet.
+    due: Option<Millis>,
+    tries: u8,
+}
+
+impl Hearing {
+    /// Once the relay has answered.
+    fn anew() -> Self {
+        Self {
+            unheard: HashSet::new(),
+            due: None,
+            tries: UNHEARD_TRIES,
+        }
+    }
+}
 
 /// What our media waits for since somebody came into the group.
 #[derive(Clone, Copy)]
@@ -1276,6 +1301,8 @@ pub struct CallEngine {
     relay_refreshing: bool,
     /// When it is asked for once more, after it couldn't be made.
     relay_refresh_again: Option<Millis>,
+    /// See [`UNHEARD_MS`].
+    hearing: Option<Hearing>,
     allocated: bool,
     /// Whether the peer has picked up. The watchdog needs this AND [`Self::allocated`], in whichever
     /// order they arrive: inbound media cannot flow before the relay answers our allocate, so arming
@@ -1465,6 +1492,7 @@ impl CallEngine {
             group_tally: GroupTally::default(),
             relay_refreshing: false,
             relay_refresh_again: None,
+            hearing: None,
             allocated: false,
             peer_has_answered: false,
             answer_recv_keys_installed: false,
@@ -1969,7 +1997,7 @@ impl CallEngine {
     /// Connect to the group's relay anew. It sends a newcomer nothing of ours over a connection
     /// that is older than they are, whatever is subscribed over it since; over one made after
     /// they came it does, as after a change of its address.
-    fn refresh_group_relay(&mut self) {
+    fn refresh_group_relay(&mut self, why: &str) {
         // One it hasn't answered yet is being set up as it is.
         if !self.started || !self.allocated || self.allocate_pending {
             return;
@@ -1977,7 +2005,7 @@ impl CallEngine {
         let Some((transaction_id, allocate)) = self.group_allocate() else {
             return;
         };
-        log::info!("voip group: connecting to the relay anew for a newcomer");
+        log::info!("voip group: connecting to the relay anew: {why}");
         self.relay_refreshing = true;
         self.allocated = false;
         self.allocate_pending = true;
@@ -1990,10 +2018,35 @@ impl CallEngine {
         self.outbox.push_back(Output::Transmit(allocate));
     }
 
+    /// Connect to the relay anew when some of the others weren't heard at its new address.
+    fn look_for_the_unheard(&mut self, now: Millis) {
+        let Some(hearing) = self.hearing.as_mut() else {
+            return;
+        };
+        if hearing.due.is_none_or(|due| now < due) {
+            return;
+        }
+        let here = self
+            .group
+            .as_ref()
+            .map(|group| group.registry.active_pids())
+            .unwrap_or_default();
+        hearing.unheard.retain(|pid| here.contains(pid));
+        if hearing.unheard.is_empty() || hearing.tries == 0 {
+            self.hearing = None;
+            return;
+        }
+        hearing.due = None;
+        hearing.tries -= 1;
+        self.refresh_group_relay("not everybody is heard over it");
+    }
+
     /// The new connection couldn't be made: the call goes on over the one there is, and it is
     /// tried once more in a while.
     pub(crate) fn relay_refresh_failed(&mut self, now: Millis, again: bool) {
         self.relay_reconnected(now);
+        // One attempt after another would hold up the call itself.
+        self.hearing = None;
         self.relay_refresh_again = again.then_some(now + RELAY_REFRESH_AGAIN_MS);
     }
 
@@ -2066,6 +2119,7 @@ impl CallEngine {
         if self.started {
             if let Some(relay_addr) = reconnect {
                 self.relay_refreshing = false;
+                self.hearing = Some(Hearing::anew());
                 self.outbox.push_back(Output::ReconnectRelay(relay_addr));
             }
             self.outbox.push_back(Output::Transmit(allocate));
@@ -2823,6 +2877,9 @@ impl CallEngine {
         if let Some(at) = self.relay_refresh_again {
             next = next.min(at);
         }
+        if let Some(at) = self.hearing.as_ref().and_then(|hearing| hearing.due) {
+            next = next.min(at);
+        }
         match self.newcomer_key {
             Some(NewcomerKey::Awaited(_, at) | NewcomerKey::Settling(at)) => next = next.min(at),
             Some(NewcomerKey::Installed) => next = 0,
@@ -2912,14 +2969,17 @@ impl CallEngine {
                 self.newcomer_key = None;
                 // A new key asked for one already: again only when that one was left out.
                 self.announce_video_keyframe();
-                self.refresh_group_relay();
+                self.hearing = Some(Hearing::anew());
+                self.refresh_group_relay("somebody came in");
                 self.announce_audio_rtcp_session();
             }
             _ => {}
         }
         if self.relay_refresh_again.take_if(|at| now >= *at).is_some() {
-            self.refresh_group_relay();
+            self.hearing = Some(Hearing::anew());
+            self.refresh_group_relay("it couldn't be before");
         }
+        self.look_for_the_unheard(now);
         if self.started && self.group.is_some() {
             self.group_tally.say(now);
         }
@@ -3589,6 +3649,11 @@ impl CallEngine {
             }
             self.allocate_pending = false;
             self.allocated = true;
+            if let (Some(hearing), Some(group)) = (self.hearing.as_mut(), self.group.as_ref()) {
+                hearing.unheard = group.registry.active_pids().into_iter().collect();
+                let before = Millis::from(UNHEARD_TRIES - hearing.tries);
+                hearing.due = Some(now + UNHEARD_MS * (before + 1));
+            }
             self.allocate_deadline = NEVER;
             #[cfg(feature = "tracing")]
             tracing::debug!(call_id = %self.call_id, "voip relay allocated");
@@ -4361,6 +4426,9 @@ impl CallEngine {
                 .video_from
                 .entry(video.pid.unwrap_or(u32::MAX))
                 .or_default() += 1;
+            if let (Some(hearing), Some(pid)) = (self.hearing.as_mut(), video.pid) {
+                hearing.unheard.remove(&pid);
+            }
             let reception = group
                 .video_reception
                 .entry(video.participant_id.clone())
@@ -4483,6 +4551,9 @@ impl CallEngine {
             .audio_from
             .entry(participant.pid.unwrap_or(u32::MAX))
             .or_default() += 1;
+        if let (Some(hearing), Some(pid)) = (self.hearing.as_mut(), participant.pid) {
+            hearing.unheard.remove(&pid);
+        }
         // A stream that restarts is a new stream, and the probe's three-packet requirement means
         // nothing if agreements from the replacement can finish a streak the retired one began. The
         // direct path retires its evidence the same way, for the same reason.
@@ -10753,6 +10824,61 @@ mod tests {
             .unwrap();
         eng.apply_group_raw_epoch(8, &epoch).unwrap();
         (eng, epoch, local_audio_ssrc, local_video_ssrc)
+    }
+
+    /// The relay's address changes as somebody leaves, and the others go there too, some after us.
+    #[test]
+    fn whoever_isnt_heard_at_the_relays_new_address_has_it_connected_anew() {
+        let anew = |eng: &mut CallEngine| {
+            let mut found = 0;
+            while let Some(output) = eng.outbox.pop_front() {
+                found += usize::from(matches!(output, Output::ReconnectRelay(_)));
+            }
+            found
+        };
+        for heard in [true, false] {
+            let (mut eng, epoch, ..) = group_allocated_engine();
+            let _ = anew(&mut eng);
+            let moved = GroupRelayRefresh {
+                relay_addr: "203.0.113.9:3480".parse().unwrap(),
+                relay_token: vec![9; 16],
+                endpoint_xor: [9; 6],
+                integrity_key: vec![9; 16],
+                warp_mi_tag_len: WARP_MI_TAG_LEN,
+            };
+            eng.commit_group_allocate(1_000, Some(moved), false)
+                .unwrap();
+            assert_eq!(anew(&mut eng), 1, "the change itself");
+            eng.relay_reconnected(1_500);
+            let mut at = 1_600;
+            let answer = allocate_success(&eng);
+            eng.handle_input(at, Input::RelayPacket(&answer));
+            if heard {
+                let packet = group_peer_audio(&epoch).protect_audio(&[0xf8, 0xff, 0xfe]);
+                eng.handle_input(at + 100, Input::RelayPacket(&packet));
+                let _ = anew(&mut eng);
+                eng.handle_input(at + UNHEARD_MS, Input::Timeout);
+                assert_eq!(anew(&mut eng), 0, "everybody is there");
+                assert!(eng.hearing.is_none());
+                continue;
+            }
+            let _ = anew(&mut eng);
+            for before in 0..UNHEARD_TRIES {
+                at += UNHEARD_MS * (Millis::from(before) + 1);
+                assert!(eng.poll_timeout().is_some_and(|due| due <= at));
+                eng.handle_input(at, Input::Timeout);
+                assert_eq!(anew(&mut eng), 1);
+                assert!(eng.take_relay_refresh(), "the call may go on without it");
+                eng.relay_reconnected(at);
+                let answer = allocate_success(&eng);
+                eng.handle_input(at, Input::RelayPacket(&answer));
+                let _ = anew(&mut eng);
+            }
+            at += UNHEARD_MS * (Millis::from(UNHEARD_TRIES) + 1);
+            eng.handle_input(at, Input::Timeout);
+            assert_eq!(anew(&mut eng), 0, "not for ever");
+            assert!(eng.hearing.is_none());
+        }
     }
 
     #[test]
