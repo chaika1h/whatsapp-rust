@@ -1462,6 +1462,21 @@ pub(crate) async fn apply_group_control(
                 decrypt_group_epoch_with_answer(&**host, call, rekey, &sender).await;
             match decrypted {
                 Ok(raw_epoch) => {
+                    let place = registry
+                        .group_state_if_current(&rekey.call_id, generation)
+                        .and_then(|state| {
+                            state
+                                .snapshot()?
+                                .participants
+                                .iter()
+                                .flat_map(|participant| &participant.devices)
+                                .find(|device| device.jid == sender)?
+                                .pid
+                        });
+                    log::info!(
+                        "voip group: the key for word {} is from place {place:?}",
+                        rekey.transaction_id
+                    );
                     commit_decrypted_group_epoch(&**host, rekey, generation, &raw_epoch)
                 }
                 Err(error) => {

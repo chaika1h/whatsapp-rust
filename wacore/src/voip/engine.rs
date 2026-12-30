@@ -79,6 +79,20 @@ const RESUBSCRIBE_MS: Millis = 15_000;
 /// key before it, and what they get of us under that one is the first they get of us at all. With
 /// no newer key by then the media goes on under the one there is.
 const NEWCOMER_KEY_MS: Millis = 4_000;
+/// How long our media waits once that key is here: whoever made it sends it to the newcomer as
+/// well, whose phone, still connecting, may have it later than we do.
+const NEWCOMER_SETTLES_MS: Millis = 1_000;
+
+/// What our media waits for since somebody came into the group.
+#[derive(Clone, Copy)]
+enum NewcomerKey {
+    /// The key of this roster transaction, till then.
+    Awaited(u32, Millis),
+    /// It is here, when is told by the next timer tick.
+    Installed,
+    /// It is here, and has till then to reach the newcomer too.
+    Settling(Millis),
+}
 /// RTCP Sender-Report cadence. WhatsApp's `voip_settings` advertises `rtcp_interval_ms=1500`.
 pub(crate) const RTCP_MS: Millis = 1500;
 /// Shortest gap between two PLIs asking the peer for a keyframe.
@@ -1260,9 +1274,10 @@ pub struct CallEngine {
     /// Until when a keepalive renews the group's subscriptions instead of repeating the last
     /// Allocate; see [`RESUBSCRIBE_MS`].
     resubscribe_until: Millis,
-    /// The roster transaction whose key our media waits for since somebody came in, and until
-    /// when; see [`NEWCOMER_KEY_MS`].
-    newcomer_key: Option<(u32, Millis)>,
+    /// See [`NEWCOMER_KEY_MS`] and [`NEWCOMER_SETTLES_MS`].
+    newcomer_key: Option<NewcomerKey>,
+    /// What went out and came in of a group's media since the log last said so.
+    group_tally: GroupTally,
     allocated: bool,
     /// Whether the peer has picked up. The watchdog needs this AND [`Self::allocated`], in whichever
     /// order they arrive: inbound media cannot flow before the relay answers our allocate, so arming
@@ -1450,6 +1465,7 @@ impl CallEngine {
             allocate_pending: false,
             resubscribe_until: 0,
             newcomer_key: None,
+            group_tally: GroupTally::default(),
             allocated: false,
             peer_has_answered: false,
             answer_recv_keys_installed: false,
@@ -1839,7 +1855,10 @@ impl CallEngine {
                     .local_epoch_transaction
                     .is_none_or(|installed| installed < update.transaction_id)
             {
-                self.newcomer_key = Some((update.transaction_id, now + NEWCOMER_KEY_MS));
+                self.newcomer_key = Some(NewcomerKey::Awaited(
+                    update.transaction_id,
+                    now + NEWCOMER_KEY_MS,
+                ));
             }
             if update.media == "audio" {
                 self.disable_video();
@@ -2088,8 +2107,11 @@ impl CallEngine {
         log::info!("voip group: our media goes under the key of word {transaction_id} now");
         group.local_epoch_transaction = Some(transaction_id);
         group.direct_fallback_active = false;
-        self.newcomer_key
-            .take_if(|(awaited, _)| transaction_id >= *awaited);
+        if let Some(NewcomerKey::Awaited(awaited, _)) = self.newcomer_key
+            && transaction_id >= awaited
+        {
+            self.newcomer_key = Some(NewcomerKey::Installed);
+        }
         // The roster arrives before its authenticated epoch during normal startup. Installing that
         // epoch creates the receiver pipelines, so refresh the allowlist at the same commit point.
         group.mixer.retain(group.registry.active_participant_ids());
@@ -2119,12 +2141,17 @@ impl CallEngine {
     /// Whether somebody came in and the key they share with us isn't here yet: what is protected
     /// by now is under one they never had.
     pub(crate) fn awaits_newcomer_key(&self) -> bool {
-        self.newcomer_key.is_some()
+        matches!(self.newcomer_key, Some(NewcomerKey::Awaited(..)))
     }
 
-    /// Whether our media can go out: under a key that everybody in the group has.
-    fn group_media_may_leave(&self) -> bool {
+    /// Whether our control packets can go out: under a key that isn't older than the newcomer.
+    fn group_control_may_leave(&self) -> bool {
         self.group_epoch_ready() && !self.awaits_newcomer_key()
+    }
+
+    /// Whether our sound and picture can: under a key that everybody in the group has.
+    fn group_media_may_leave(&self) -> bool {
+        self.group_epoch_ready() && self.newcomer_key.is_none()
     }
 
     /// Whether the relay has acknowledged our allocate.
@@ -2423,7 +2450,7 @@ impl CallEngine {
         urgency: KeyframeUrgency,
         due_only: bool,
     ) -> bool {
-        if !self.group_media_may_leave() {
+        if !self.group_control_may_leave() {
             return false;
         }
         let Some(group) = self.group.as_mut() else {
@@ -2469,7 +2496,7 @@ impl CallEngine {
     }
 
     fn group_keyframe_deadline(&self) -> Option<Millis> {
-        if !self.group_media_may_leave()
+        if !self.group_control_may_leave()
             || !self
                 .media
                 .as_ref()
@@ -2760,8 +2787,10 @@ impl CallEngine {
             return None;
         }
         let mut next = self.keepalive_deadline;
-        if let Some((_, deadline)) = self.newcomer_key {
-            next = next.min(deadline);
+        match self.newcomer_key {
+            Some(NewcomerKey::Awaited(_, at) | NewcomerKey::Settling(at)) => next = next.min(at),
+            Some(NewcomerKey::Installed) => next = 0,
+            None => {}
         }
         if let Some(deadline) = self.group_keyframe_deadline() {
             next = next.min(deadline);
@@ -2831,14 +2860,28 @@ impl CallEngine {
                 .push_back(Output::Event(CallEvent::RelayAllocateTimedOut));
             return;
         }
-        if let Some((transaction, deadline)) = self.newcomer_key
-            && now >= deadline
-        {
-            log::info!("voip group: no key for word {transaction} came, our media goes on");
-            self.newcomer_key = None;
-            // The frames left out meanwhile are ones that later frames build on.
-            self.require_video_keyframe();
-            self.announce_audio_rtcp_session();
+        match self.newcomer_key {
+            Some(NewcomerKey::Installed) => {
+                self.newcomer_key = Some(NewcomerKey::Settling(now + NEWCOMER_SETTLES_MS));
+            }
+            Some(NewcomerKey::Awaited(_, at) | NewcomerKey::Settling(at)) if now >= at => {
+                log::info!(
+                    "voip group: our media goes on after a newcomer, with their key: {}",
+                    !self.awaits_newcomer_key()
+                );
+                if self.awaits_newcomer_key() {
+                    // The frames left out meanwhile are ones that later frames build on.
+                    self.require_video_keyframe();
+                }
+                self.newcomer_key = None;
+                // A new key asked for one already: again only when that one was left out.
+                self.announce_video_keyframe();
+                self.announce_audio_rtcp_session();
+            }
+            _ => {}
+        }
+        if self.started && self.group.is_some() {
+            self.group_tally.say(now);
         }
         if self.started && now >= self.keepalive_deadline {
             // Re-send the same allocate (consent freshness) plus a fresh-id WA ping.
@@ -3171,7 +3214,7 @@ impl CallEngine {
     }
 
     fn announce_audio_rtcp_session(&mut self) {
-        if !self.group_media_may_leave() {
+        if !self.group_control_may_leave() {
             return;
         }
         let Some(m) = self.media.as_mut().filter(|m| !m.audio_rtcp_announced) else {
@@ -3191,7 +3234,7 @@ impl CallEngine {
     /// Audio and video share one wall-clock sample for lip sync, and each maps it to its own media
     /// clock at that same instant.
     fn emit_sender_reports(&mut self, monotonic_ms: Millis, wallclock_ms: u64) {
-        if !self.group_media_may_leave() {
+        if !self.group_control_may_leave() {
             return;
         }
         let group_reports = self.group.as_mut().map(|group| {
@@ -3477,6 +3520,9 @@ impl CallEngine {
     }
 
     fn on_stun(&mut self, now: Millis, pkt: &[u8]) {
+        if let Some(kind) = stun::stun_message_type(pkt) {
+            *self.group_tally.relay_messages.entry(kind).or_default() += 1;
+        }
         // Consent freshness (RFC 7675): answer a binding request with a binding success.
         if stun::stun_message_type(pkt) == Some(stun::MSG_BINDING_REQUEST)
             && let Some(req_tx) = stun::stun_transaction_id(pkt)
@@ -4274,8 +4320,14 @@ impl CallEngine {
         };
         if wire_header.payload_type == RTP_PAYLOAD_TYPE_H264 {
             let Some(video) = group.registry.unprotect_video(pkt) else {
+                self.group_tally.unopened += 1;
                 return;
             };
+            *self
+                .group_tally
+                .video_from
+                .entry(video.pid.unwrap_or(u32::MAX))
+                .or_default() += 1;
             let reception = group
                 .video_reception
                 .entry(video.participant_id.clone())
@@ -4377,6 +4429,7 @@ impl CallEngine {
         let participant = match group.registry.unprotect_audio(pkt) {
             Ok(participant) => participant,
             Err(GroupAudioReject::Unprotect) => {
+                self.group_tally.unopened += 1;
                 self.media_stats.srtp_unprotect_failed =
                     self.media_stats.srtp_unprotect_failed.saturating_add(1);
                 return;
@@ -4386,11 +4439,17 @@ impl CallEngine {
             // expected event, not a fault -- and the finding here is that it must not be reported as
             // a failing tag, which it no longer is. A counter for expected drops is its own change.
             Err(GroupAudioReject::Unroutable) => {
+                self.group_tally.unrouted += 1;
                 log::trace!("voip: group audio for an SSRC no longer on the roster");
                 return;
             }
         };
         self.media_stats.rtp_received = self.media_stats.rtp_received.saturating_add(1);
+        *self
+            .group_tally
+            .audio_from
+            .entry(participant.pid.unwrap_or(u32::MAX))
+            .or_default() += 1;
         // A stream that restarts is a new stream, and the probe's three-packet requirement means
         // nothing if agreements from the replacement can finish a streak the retired one began. The
         // direct path retires its evidence the same way, for the same reason.
@@ -4730,6 +4789,7 @@ impl CallEngine {
         // accepts. `enable_sframe` is recv-decrypt-only (see CallConfig). This matches the
         // pre-refactor send path; send-side SFrame is intentionally not wired.
         let packet = m.pipe.protect_audio(&pcm_state.encoded);
+        self.group_tally.sent_audio += 1;
         self.outbox.push_back(Output::Transmit(Bytes::from(packet)));
     }
 
@@ -4782,6 +4842,7 @@ impl CallEngine {
         }
         m.audio_tx_invalid_streak = 0;
         let packet = m.pipe.protect_audio(payload);
+        self.group_tally.sent_audio += 1;
         self.outbox.push_back(Output::Transmit(Bytes::from(packet)));
     }
 
@@ -4855,6 +4916,7 @@ impl CallEngine {
         }
         v.keyframe_required = false;
         v.keyframe_announced = false;
+        self.group_tally.sent_video += packets.len() as u32;
         // A group call's packets belong to one SRTP epoch, which a rekey retires; only a 1:1
         // call answers NACKs, so only it keeps them.
         let answers_nacks = self.group.is_none();
@@ -4871,6 +4933,46 @@ impl CallEngine {
             }
             self.outbox.push_back(Output::Transmit(packet));
         }
+    }
+}
+
+/// How often the log says what went out and came in of a group's media.
+const GROUP_TALLY_MS: Millis = 10_000;
+
+/// What went out and came in of a group's media, by the places of who sent it.
+#[derive(Default)]
+struct GroupTally {
+    said: Millis,
+    sent_audio: u32,
+    sent_video: u32,
+    audio_from: std::collections::BTreeMap<u32, u32>,
+    video_from: std::collections::BTreeMap<u32, u32>,
+    unrouted: u32,
+    unopened: u32,
+    /// The relay's own messages, by their type.
+    relay_messages: std::collections::BTreeMap<u16, u32>,
+}
+
+impl GroupTally {
+    fn say(&mut self, now: Millis) {
+        if now < self.said + GROUP_TALLY_MS {
+            return;
+        }
+        log::info!(
+            "voip group: we sent {} of sound, {} of picture; came by place: sound {:?}, picture \
+             {:?}; {} of nobody's, {} not opened; the relay's messages {:?}",
+            self.sent_audio,
+            self.sent_video,
+            self.audio_from,
+            self.video_from,
+            self.unrouted,
+            self.unopened,
+            self.relay_messages,
+        );
+        *self = Self {
+            said: now,
+            ..Self::default()
+        };
     }
 }
 
@@ -5820,7 +5922,14 @@ mod encoded_tests {
             assert!(!sent(&mut engine, 101), "not under the key they lack");
             if key_comes {
                 engine.apply_group_raw_epoch(8, &[0x48; 32]).unwrap();
-                assert!(sent(&mut engine, 102), "at once under the one they have");
+                assert_eq!(engine.poll_timeout(), Some(0));
+                engine.handle_input(102, Input::Timeout);
+                assert!(
+                    !sent(&mut engine, 103),
+                    "nor before it can have reached them"
+                );
+                engine.handle_input(102 + NEWCOMER_SETTLES_MS, Input::Timeout);
+                assert!(sent(&mut engine, 103 + NEWCOMER_SETTLES_MS));
             } else {
                 assert!(
                     engine
@@ -6004,6 +6113,8 @@ mod encoded_tests {
         );
 
         // Still owed, though: the plane keeps dropping until it arrives.
+        newcomer_settles(&mut engine);
+        assert_eq!(keyframe_requests(&drain(&mut engine)), 0);
         engine.handle_input(5, Input::VideoFrame(&delta));
         assert!(drain(&mut engine).iter().all(|output| !matches!(
             output,
@@ -6018,6 +6129,12 @@ mod encoded_tests {
                 if parse_rtp_header(packet)
                     .is_some_and(|header| header.payload_type == RTP_PAYLOAD_TYPE_H264)
         )));
+    }
+
+    /// The time a newcomer has to get the key that was just installed.
+    fn newcomer_settles(engine: &mut CallEngine) {
+        engine.handle_input(4, Input::Timeout);
+        engine.handle_input(4 + NEWCOMER_SETTLES_MS, Input::Timeout);
     }
 
     fn keyframe_requests(outputs: &[Output]) -> usize {
@@ -6094,6 +6211,7 @@ mod encoded_tests {
             "the request the gate swallowed has to be raised again on install"
         );
 
+        newcomer_settles(&mut engine);
         engine.handle_input(5, Input::VideoFrame(&idr));
         assert!(
             drain(&mut engine).iter().any(|output| matches!(
