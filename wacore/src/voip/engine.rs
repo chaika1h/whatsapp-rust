@@ -78,19 +78,39 @@ const NEWCOMER_KEY_MS: Millis = 4_000;
 const NEWCOMER_SETTLES_MS: Millis = 1_000;
 /// How long after a new connection to the relay couldn't be made it is tried once more.
 const RELAY_REFRESH_AGAIN_MS: Millis = 3_000;
-/// How long the others have to be heard over a new connection to the relay, and so much longer
-/// each time. As its address changes they go there as well, some after us, and over a connection
-/// older than theirs it sends us nothing of them. A muted phone still sends twice a second.
-const UNHEARD_MS: Millis = 2_000;
-/// So often at most it is connected to anew for that.
-const UNHEARD_TRIES: u8 = 3;
+/// What is done about others who aren't heard over a new connection to the relay, one after
+/// another till they are, and how long after the last. As its address changes they go there as
+/// well, some after us, and it sends us nothing of some of them. A muted phone still sends twice a
+/// second.
+const FOR_THE_UNHEARD: [(Millis, Remedy); 5] = [
+    (2_000, Remedy::Subscribe),
+    (2_000, Remedy::Subscribe),
+    (3_000, Remedy::Connect),
+    (3_000, Remedy::Subscribe),
+    (4_000, Remedy::Connect),
+];
+/// How long they are left out of our subscriptions before they are in them again.
+const LEFT_OUT_MS: Millis = 300;
+const LAST_LOOK_MS: Millis = 4_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Remedy {
+    /// Take them out of our subscriptions, and in again: a list the relay has already is no news
+    /// to it.
+    Subscribe,
+    /// Connect to it anew.
+    Connect,
+}
 
 /// Who is still to be heard since the relay's address changed, or somebody came in.
 struct Hearing {
     unheard: HashSet<u32>,
     /// Until when; none while the relay hasn't answered yet.
     due: Option<Millis>,
-    tries: u8,
+    /// How much of [`FOR_THE_UNHEARD`] was done.
+    done: usize,
+    /// When they are in our subscriptions again.
+    back_in: Option<Millis>,
 }
 
 impl Hearing {
@@ -99,8 +119,17 @@ impl Hearing {
         Self {
             unheard: HashSet::new(),
             due: None,
-            tries: UNHEARD_TRIES,
+            done: 0,
+            back_in: None,
         }
+    }
+
+    /// Look who is heard once the next thing is to be done, or whether the last one helped.
+    fn look_after(&mut self, now: Millis) {
+        let after = FOR_THE_UNHEARD
+            .get(self.done)
+            .map_or(LAST_LOOK_MS, |(after, _)| *after);
+        self.due = Some(now + after);
     }
 }
 
@@ -1301,7 +1330,7 @@ pub struct CallEngine {
     relay_refreshing: bool,
     /// When it is asked for once more, after it couldn't be made.
     relay_refresh_again: Option<Millis>,
-    /// See [`UNHEARD_MS`].
+    /// See [`FOR_THE_UNHEARD`].
     hearing: Option<Hearing>,
     allocated: bool,
     /// Whether the peer has picked up. The watchdog needs this AND [`Self::allocated`], in whichever
@@ -1975,11 +2004,16 @@ impl CallEngine {
 
     /// The group's Allocate as things are now, under a fresh transaction id.
     fn group_allocate(&mut self) -> Option<([u8; 12], Bytes)> {
-        let transaction_id = self.tx_ids.next_tx_id();
-        let group = self.group.as_ref()?;
         // The registry already excludes this endpoint and retains authoritative receiver PIDs.
         // A relay-only control must never rebuild subscriptions from an obsolete raw roster.
-        let pids = group.registry.active_pids();
+        let pids = self.group.as_ref()?.registry.active_pids();
+        self.group_allocate_for(&pids)
+    }
+
+    /// The same with these others alone subscribed to.
+    fn group_allocate_for(&mut self, pids: &[u32]) -> Option<([u8; 12], Bytes)> {
+        let transaction_id = self.tx_ids.next_tx_id();
+        let group = self.group.as_ref()?;
         let allocate =
             stun::build_wasm_group_stun_allocate_request(&stun::WasmGroupStunAllocateRequest {
                 transaction_id: &transaction_id,
@@ -1989,7 +2023,7 @@ impl CallEngine {
                 stream_ssrcs: &group.stream_ssrcs,
                 app_data_ssrc: group.app_data_ssrc,
                 hbh_fec_ssrcs: &group.hbh_fec_ssrcs,
-                participant_pids: &pids,
+                participant_pids: pids,
             });
         Some((transaction_id, Bytes::from(allocate)))
     }
@@ -2018,27 +2052,62 @@ impl CallEngine {
         self.outbox.push_back(Output::Transmit(allocate));
     }
 
-    /// Connect to the relay anew when some of the others weren't heard at its new address.
+    /// Do something about the others who weren't heard over the new connection.
     fn look_for_the_unheard(&mut self, now: Millis) {
+        let here = self
+            .group
+            .as_ref()
+            .map(|group| group.registry.active_pids())
+            .unwrap_or_default();
+        let Some(hearing) = self.hearing.as_mut() else {
+            return;
+        };
+        if hearing.back_in.take_if(|at| now >= *at).is_some()
+            && let Some((_, allocate)) = self.group_allocate()
+        {
+            self.outbox.push_back(Output::Transmit(allocate));
+        }
         let Some(hearing) = self.hearing.as_mut() else {
             return;
         };
         if hearing.due.is_none_or(|due| now < due) {
             return;
         }
-        let here = self
-            .group
-            .as_ref()
-            .map(|group| group.registry.active_pids())
-            .unwrap_or_default();
         hearing.unheard.retain(|pid| here.contains(pid));
-        if hearing.unheard.is_empty() || hearing.tries == 0 {
+        let Some((_, remedy)) = FOR_THE_UNHEARD
+            .get(hearing.done)
+            .filter(|_| !hearing.unheard.is_empty())
+        else {
+            log::info!(
+                "voip group: not heard: {:?}, after {} things done about it",
+                hearing.unheard,
+                hearing.done
+            );
             self.hearing = None;
             return;
+        };
+        hearing.done += 1;
+        log::info!(
+            "voip group: not heard: {:?}, so {remedy:?}",
+            hearing.unheard
+        );
+        match remedy {
+            Remedy::Subscribe => {
+                hearing.back_in = Some(now + LEFT_OUT_MS);
+                hearing.look_after(now);
+                let heard: Vec<u32> = here
+                    .into_iter()
+                    .filter(|pid| !hearing.unheard.contains(pid))
+                    .collect();
+                if let Some((_, allocate)) = self.group_allocate_for(&heard) {
+                    self.outbox.push_back(Output::Transmit(allocate));
+                }
+            }
+            Remedy::Connect => {
+                hearing.due = None;
+                self.refresh_group_relay("not everybody is heard over it");
+            }
         }
-        hearing.due = None;
-        hearing.tries -= 1;
-        self.refresh_group_relay("not everybody is heard over it");
     }
 
     /// The new connection couldn't be made: the call goes on over the one there is, and it is
@@ -2877,8 +2946,11 @@ impl CallEngine {
         if let Some(at) = self.relay_refresh_again {
             next = next.min(at);
         }
-        if let Some(at) = self.hearing.as_ref().and_then(|hearing| hearing.due) {
-            next = next.min(at);
+        if let Some(hearing) = self.hearing.as_ref() {
+            next = [hearing.due, hearing.back_in]
+                .into_iter()
+                .flatten()
+                .fold(next, Millis::min);
         }
         match self.newcomer_key {
             Some(NewcomerKey::Awaited(_, at) | NewcomerKey::Settling(at)) => next = next.min(at),
@@ -2984,9 +3056,17 @@ impl CallEngine {
             self.group_tally.say(now);
         }
         if self.started && now >= self.keepalive_deadline {
-            // Re-send the same allocate (consent freshness) plus a fresh-id WA ping.
-            self.outbox
-                .push_back(Output::Transmit(self.allocate.clone()));
+            // Re-send the same allocate (consent freshness) plus a fresh-id WA ping. In a group it
+            // is a new one each time, so that the relay looks at whom we subscribe to again. One
+            // still unanswered is repeated as it is, so that its answer is known for it. The
+            // others' answers are nobody's: a refusal of one must not end a working call.
+            let renewed = if self.allocate_pending {
+                None
+            } else {
+                self.group_allocate().map(|(_, allocate)| allocate)
+            };
+            let allocate = renewed.unwrap_or_else(|| self.allocate.clone());
+            self.outbox.push_back(Output::Transmit(allocate));
             let tx = self.tx_ids.next_tx_id();
             let ping = stun::build_whatsapp_ping(&tx);
             self.outbox
@@ -3651,8 +3731,7 @@ impl CallEngine {
             self.allocated = true;
             if let (Some(hearing), Some(group)) = (self.hearing.as_mut(), self.group.as_ref()) {
                 hearing.unheard = group.registry.active_pids().into_iter().collect();
-                let before = Millis::from(UNHEARD_TRIES - hearing.tries);
-                hearing.due = Some(now + UNHEARD_MS * (before + 1));
+                hearing.look_after(now);
             }
             self.allocate_deadline = NEVER;
             #[cfg(feature = "tracing")]
@@ -6062,6 +6141,46 @@ mod encoded_tests {
         engine.apply_group_update(5_000, &left).expect("roster");
         engine.handle_input(9_000, Input::Timeout);
         assert_eq!(anew(&drain(&mut engine)), None);
+    }
+
+    #[test]
+    fn a_groups_subscriptions_are_renewed_with_each_keepalive() {
+        let mut engine = group_engine();
+        engine.start(0, 1_700_000_000_000);
+        let subscriptions = stun::create_wasm_group_receiver_subscriptions(
+            &engine.group.as_ref().unwrap().registry.active_pids(),
+        );
+        let allocates = |engine: &mut CallEngine, now| -> Vec<Vec<u8>> {
+            engine.handle_input(now, Input::Timeout);
+            drain(engine)
+                .into_iter()
+                .filter_map(|output| match output {
+                    Output::Transmit(packet)
+                        if packet
+                            .windows(subscriptions.len())
+                            .any(|window| window == subscriptions) =>
+                    {
+                        Some(stun::stun_transaction_id(&packet).unwrap().to_vec())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let _ = drain(&mut engine);
+        // Not answered yet: the same again, which its answer is known by.
+        let waiting = allocates(&mut engine, KEEPALIVE_MS);
+        let current = engine.allocate_transaction_id.unwrap().to_vec();
+        assert_eq!(waiting, [current]);
+        let success = allocation_success(&engine);
+        engine.handle_input(KEEPALIVE_MS + 1, Input::RelayPacket(&success));
+        let _ = drain(&mut engine);
+
+        let first = allocates(&mut engine, 2 * KEEPALIVE_MS);
+        let later = allocates(&mut engine, 60 * KEEPALIVE_MS);
+        assert_eq!((first.len(), later.len()), (1, 1));
+        assert_ne!(first, waiting);
+        assert_ne!(first, later, "each is one the relay has to look at");
+        assert!(engine.is_allocated());
     }
 
     #[test]
@@ -10857,25 +10976,31 @@ mod tests {
                 let packet = group_peer_audio(&epoch).protect_audio(&[0xf8, 0xff, 0xfe]);
                 eng.handle_input(at + 100, Input::RelayPacket(&packet));
                 let _ = anew(&mut eng);
-                eng.handle_input(at + UNHEARD_MS, Input::Timeout);
+                eng.handle_input(at + FOR_THE_UNHEARD[0].0, Input::Timeout);
                 assert_eq!(anew(&mut eng), 0, "everybody is there");
                 assert!(eng.hearing.is_none());
                 continue;
             }
             let _ = anew(&mut eng);
-            for before in 0..UNHEARD_TRIES {
-                at += UNHEARD_MS * (Millis::from(before) + 1);
+            for (after, remedy) in FOR_THE_UNHEARD {
+                at += after;
                 assert!(eng.poll_timeout().is_some_and(|due| due <= at));
                 eng.handle_input(at, Input::Timeout);
-                assert_eq!(anew(&mut eng), 1);
-                assert!(eng.take_relay_refresh(), "the call may go on without it");
-                eng.relay_reconnected(at);
-                let answer = allocate_success(&eng);
-                eng.handle_input(at, Input::RelayPacket(&answer));
+                assert_eq!(anew(&mut eng), usize::from(remedy == Remedy::Connect));
+                if remedy == Remedy::Connect {
+                    assert!(eng.take_relay_refresh(), "the call may go on without it");
+                    eng.relay_reconnected(at);
+                    let answer = allocate_success(&eng);
+                    eng.handle_input(at, Input::RelayPacket(&answer));
+                } else {
+                    let hearing = eng.hearing.as_ref().unwrap();
+                    assert_eq!(hearing.back_in, Some(at + LEFT_OUT_MS));
+                    eng.handle_input(at + LEFT_OUT_MS, Input::Timeout);
+                    assert_eq!(eng.hearing.as_ref().unwrap().back_in, None);
+                }
                 let _ = anew(&mut eng);
             }
-            at += UNHEARD_MS * (Millis::from(UNHEARD_TRIES) + 1);
-            eng.handle_input(at, Input::Timeout);
+            eng.handle_input(at + 60_000, Input::Timeout);
             assert_eq!(anew(&mut eng), 0, "not for ever");
             assert!(eng.hearing.is_none());
         }
