@@ -81,8 +81,8 @@ const NEWCOMER_SETTLES_MS: Millis = 1_000;
 /// they are left out of it for a moment and named again, these times after their key settled.
 const NAMED_AGAIN_MS: [Millis; 3] = [0, 2_000, 3_000];
 const LEFT_OUT_MS: Millis = 300;
-/// How long we stay at a relay that is offered no more, to see whether the others are heard there
-/// still: at a new one we are sent nothing of who got there before us.
+/// How long we stay at a relay that is offered no more as somebody leaves, to see whether the
+/// others are heard there still: they stay at it, and at the new one we were sent nothing of them.
 const LEAVING_MS: Millis = 4_000;
 /// What came by then may have been under way when they left.
 const LEFT_BEHIND_MS: Millis = 1_000;
@@ -1898,10 +1898,11 @@ impl CallEngine {
                 .copied()
                 .filter(|pid| !previous_pids.contains(pid))
                 .collect();
+            let somebody_came = !came.is_empty();
             if let Some(newcomers) = self.newcomers.as_mut() {
                 newcomers.pids.retain(|pid| current_pids.contains(pid));
             }
-            if !came.is_empty() {
+            if somebody_came {
                 let earlier = self.newcomers.take().map(|before| before.pids);
                 self.newcomers = Some(Newcomers {
                     pids: came
@@ -1942,7 +1943,11 @@ impl CallEngine {
                 // an IDR even when no locally queued video happened to require purging.
                 self.require_video_keyframe();
             }
-            let relay_refresh = self.stay_for_now(now, relay_refresh);
+            let relay_refresh = if somebody_came {
+                self.go_along(relay_refresh)
+            } else {
+                self.stay_for_now(now, relay_refresh)
+            };
             self.commit_group_allocate(now, relay_refresh, subscriptions_changed)?;
             self.sync_group_epoch()?;
         } else if advances_relay {
@@ -2110,7 +2115,16 @@ impl CallEngine {
         }
     }
 
-    /// The relay an update names, unless it is another than ours and ours still works.
+    /// As somebody comes in everybody goes to the relay that is offered then, and the newcomer is
+    /// there alone: so do we, at once, also from one we stayed at till now.
+    fn go_along(&mut self, relay_refresh: Option<GroupRelayRefresh>) -> Option<GroupRelayRefresh> {
+        let spare = self.spare_relay.take();
+        let leaving = self.leaving.take().map(|leaving| leaving.to);
+        relay_refresh.or(leaving).or(spare)
+    }
+
+    /// The relay an update names, unless it is another than ours and ours still works. As somebody
+    /// leaves, those who stay go on over the one they have.
     fn stay_for_now(
         &mut self,
         now: Millis,
@@ -11086,6 +11100,49 @@ mod tests {
             assert!(!eng.is_terminated());
             assert_eq!(eng.relay_token, [9; 16]);
         }
+    }
+
+    /// As somebody leaves the others stay at the relay, though it is offered no more; as somebody
+    /// comes in they all go to the one offered then.
+    #[test]
+    fn we_go_to_another_relay_with_the_others_as_somebody_comes_in() {
+        let there = "203.0.113.9:3480";
+        for stayed in [false, true] {
+            let (mut eng, ..) = group_allocated_engine();
+            let ours = eng.relay_addr;
+            if stayed {
+                assert!(
+                    eng.stay_for_now(1_000, Some(relay_at("203.0.113.8:3480")))
+                        .is_none()
+                );
+                assert_eq!(eng.relay_addr, ours);
+            }
+            let to = eng.go_along(Some(relay_at(there)));
+            eng.commit_group_allocate(2_000, to, true).unwrap();
+            assert_eq!(redials(&mut eng), 1, "at once");
+            assert_eq!(eng.relay_addr, there.parse().unwrap());
+            assert!(eng.leaving.is_none() && eng.spare_relay.is_none());
+
+            // An update that names none sends us to the one we were to go to.
+            let (mut eng, ..) = group_allocated_engine();
+            assert!(eng.stay_for_now(1_000, Some(relay_at(there))).is_none());
+            let to = eng.go_along(None);
+            assert_eq!(to.unwrap().relay_addr, there.parse().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_roster_with_somebody_new_doesnt_wait_at_the_old_relay() {
+        let (mut eng, ..) = group_allocated_engine();
+        assert!(
+            eng.stay_for_now(1_000, Some(relay_at("203.0.113.9:3480")))
+                .is_none()
+        );
+        let _ = redials(&mut eng);
+        eng.apply_group_update(2_000, &group_update_with_other(8))
+            .unwrap();
+        assert_eq!(redials(&mut eng), 1);
+        assert_eq!(eng.relay_addr, "203.0.113.9:3480".parse().unwrap());
     }
 
     #[test]
