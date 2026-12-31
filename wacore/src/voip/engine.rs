@@ -81,6 +81,8 @@ const NEWCOMER_SETTLES_MS: Millis = 1_000;
 /// they are left out of it for a moment and named again, these times after their key settled.
 const NAMED_AGAIN_MS: [Millis; 3] = [0, 2_000, 3_000];
 const LEFT_OUT_MS: Millis = 300;
+/// Not heard for this long is silent: a muted phone sends twice a second.
+const SILENT_MS: Millis = 1_500;
 /// How long we stay at a relay that is offered no more as somebody leaves, to see whether the
 /// others are heard there still: they stay at it, and at the new one we were sent nothing of them.
 const LEAVING_MS: Millis = 4_000;
@@ -1309,8 +1311,13 @@ pub struct CallEngine {
     spare_relay: Option<GroupRelayRefresh>,
     /// When each of a group's places was last heard or seen.
     last_heard: HashMap<u32, Millis>,
+    /// Somebody came in: the next Allocate goes over a connection of its own.
+    connect_anew: bool,
+    /// The connection asked for replaces a working one to the same relay: without it the call
+    /// goes on over that one.
+    relay_refreshing: bool,
     /// When the relay last said something.
-    relay_spoke: Millis,
+    relay_spoke: Option<Millis>,
     allocated: bool,
     /// Whether the peer has picked up. The watchdog needs this AND [`Self::allocated`], in whichever
     /// order they arrive: inbound media cannot flow before the relay answers our allocate, so arming
@@ -1502,7 +1509,9 @@ impl CallEngine {
             leaving: None,
             spare_relay: None,
             last_heard: HashMap::new(),
-            relay_spoke: 0,
+            connect_anew: false,
+            relay_refreshing: false,
+            relay_spoke: None,
             allocated: false,
             peer_has_answered: false,
             answer_recv_keys_installed: false,
@@ -1898,7 +1907,12 @@ impl CallEngine {
                 .copied()
                 .filter(|pid| !previous_pids.contains(pid))
                 .collect();
-            let somebody_came = !came.is_empty();
+            // One with another place than before is no newcomer to the relay.
+            let somebody_came = group
+                .registry
+                .active_device_ids()
+                .iter()
+                .any(|device| !previous_devices.contains(device));
             if let Some(newcomers) = self.newcomers.as_mut() {
                 newcomers.pids.retain(|pid| current_pids.contains(pid));
             }
@@ -1944,6 +1958,8 @@ impl CallEngine {
                 self.require_video_keyframe();
             }
             let relay_refresh = if somebody_came {
+                // Not while the first connection is being made.
+                self.connect_anew = self.started && self.relay_spoke.is_some();
                 self.go_along(relay_refresh)
             } else {
                 self.stay_for_now(now, relay_refresh)
@@ -2072,7 +2088,13 @@ impl CallEngine {
         }
     }
 
-    /// Leave the newcomers out of our subscriptions for a moment, and name them again.
+    /// Whether the connection last asked for only replaces a working one; asked once.
+    pub(crate) fn take_relay_refresh(&mut self) -> bool {
+        std::mem::take(&mut self.relay_refreshing)
+    }
+
+    /// Leave the newcomers out of our subscriptions for a moment, and name them again; with whoever
+    /// isn't heard any more since the connection was made anew for them.
     fn name_newcomers_again(&mut self, now: Millis) {
         let Some(mut newcomers) = self.newcomers.take() else {
             return;
@@ -2089,16 +2111,22 @@ impl CallEngine {
                 // Another list is on its way.
                 newcomers.next = Some(now + LEFT_OUT_MS);
             } else {
+                let silent = |pid: &u32| {
+                    self.last_heard
+                        .get(pid)
+                        .is_none_or(|at| now >= at + SILENT_MS)
+                };
                 let others: Vec<u32> = self
                     .group
                     .as_ref()
                     .map(|group| group.registry.active_pids())
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|pid| !newcomers.pids.contains(pid))
+                    .filter(|pid| !newcomers.pids.contains(pid) && !silent(pid))
                     .collect();
                 log::info!(
-                    "voip group: {:?} left out for a moment and named again",
+                    "voip group: all but {others:?} left out for a moment and named again; came \
+                     in: {:?}",
                     newcomers.pids
                 );
                 if let Some((_, allocate)) = self.group_allocate_for(&others) {
@@ -2137,7 +2165,7 @@ impl CallEngine {
             return Some(to);
         }
         log::info!("voip group: our relay is offered no more, staying to see who is heard");
-        self.relay_spoke = now;
+        self.relay_spoke = Some(now);
         self.leaving = Some(Leaving {
             to,
             since: now,
@@ -2154,7 +2182,9 @@ impl CallEngine {
 
     fn leave_relay_if_unheard(&mut self, now: Millis) {
         if (self.leaving.is_some() || self.spare_relay.is_some())
-            && now >= self.relay_spoke + RELAY_SILENT_MS
+            && self
+                .relay_spoke
+                .is_none_or(|at| now >= at + RELAY_SILENT_MS)
         {
             self.relay_lost(now);
             return;
@@ -2251,6 +2281,17 @@ impl CallEngine {
             // New credentials invalidate the allocation even on the same endpoint; address-only
             // checks would leave the fresh token/key without an acknowledgement or timeout.
             self.allocated = false;
+        }
+        // The relay sends a newcomer nothing of ours over a connection older than they are, whoever
+        // is named over it since. Made at once, as they come in, it is as new as those of the
+        // others; made later it lost us the sound of who was there.
+        if std::mem::take(&mut self.connect_anew) && reconnect.is_none() {
+            log::info!("voip group: connecting to the relay anew as somebody comes in");
+            reconnect = Some(self.relay_addr);
+            self.allocated = false;
+            self.relay_refreshing = true;
+        } else {
+            self.relay_refreshing = false;
         }
         self.allocate_pending = true;
         if self.started && reconnect.is_none() {
@@ -3761,7 +3802,7 @@ impl CallEngine {
     }
 
     fn on_stun(&mut self, now: Millis, pkt: &[u8]) {
-        self.relay_spoke = now;
+        self.relay_spoke = Some(now);
         if let Some(kind) = stun::stun_message_type(pkt) {
             *self.group_tally.relay_messages.entry(kind).or_default() += 1;
         }
@@ -7329,26 +7370,40 @@ mod encoded_tests {
         let _ = drain(&mut engine);
         assert!(engine.is_allocated());
 
+        // Two more come in, over a connection made anew for them.
         let mut update = group_update();
         update.transaction_id = 8;
-        let peer = Jid::new("15550003333", Server::Lid);
-        update.participants.push(GroupCallParticipant {
-            jid: peer.clone(),
-            pn: None,
-            state: Some("connected".to_string()),
-            participant_type: None,
-            error: None,
-            devices: vec![GroupCallDevice {
-                jid: peer,
-                platform: None,
-                pid: Some(3),
-                capability_version: None,
-                capability: Vec::new(),
-            }],
-        });
+        for (user, pid) in [("15550003333", 3), ("15550004444", 4)] {
+            let peer = Jid::new(user, Server::Lid);
+            update.participants.push(GroupCallParticipant {
+                jid: peer.clone(),
+                pn: None,
+                state: Some("connected".to_string()),
+                participant_type: None,
+                error: None,
+                devices: vec![GroupCallDevice {
+                    jid: peer,
+                    platform: None,
+                    pid: Some(pid),
+                    capability_version: None,
+                    capability: Vec::new(),
+                }],
+            });
+        }
         let mut relay = group_relay();
         relay.transaction_id = Some(8);
         update.relay = Some(relay);
+        engine.apply_group_update(1_000, &update).expect("two more");
+        engine.relay_reconnected(1_500);
+        let success = allocation_success(&engine);
+        engine.handle_input(1_501, Input::RelayPacket(&success));
+        let _ = drain(&mut engine);
+        assert!(engine.is_allocated());
+
+        // One leaves: only the list changes.
+        update.transaction_id = 9;
+        update.participants.pop();
+        update.relay.as_mut().unwrap().transaction_id = Some(9);
         engine
             .apply_group_update(2_000, &update)
             .expect("roster-only PID refresh");
@@ -7380,27 +7435,13 @@ mod encoded_tests {
         );
 
         let mut unacked = update;
-        unacked.transaction_id = 9;
-        let next_peer = Jid::new("15550004444", Server::Lid);
-        unacked.participants.push(GroupCallParticipant {
-            jid: next_peer.clone(),
-            pn: None,
-            state: Some("connected".to_string()),
-            participant_type: None,
-            error: None,
-            devices: vec![GroupCallDevice {
-                jid: next_peer,
-                platform: None,
-                pid: Some(4),
-                capability_version: None,
-                capability: Vec::new(),
-            }],
-        });
+        unacked.transaction_id = 10;
+        unacked.participants.pop();
         unacked
             .relay
             .as_mut()
             .expect("relay snapshot")
-            .transaction_id = Some(9);
+            .transaction_id = Some(10);
         engine
             .apply_group_update(3_000, &unacked)
             .expect("second PID refresh");
@@ -11001,6 +11042,10 @@ mod tests {
         eng.apply_group_update(2, &group_update_with_other(8))
             .unwrap();
         eng.apply_group_raw_epoch(8, &epoch).unwrap();
+        // The connection made anew for them, answered.
+        let answer = allocate_success(&eng);
+        eng.handle_input(1, Input::RelayPacket(&answer));
+        let _ = drain(&mut eng);
         (eng, epoch, local_audio_ssrc, local_video_ssrc)
     }
 
@@ -11092,7 +11137,7 @@ mod tests {
                 eng.handle_input(1_100, Input::RelayPacket(&refusal));
             } else {
                 // Still there, but with no answer to our list.
-                eng.relay_spoke = 1_000 + ALLOCATE_TIMEOUT_MS;
+                eng.relay_spoke = Some(1_000 + ALLOCATE_TIMEOUT_MS);
                 eng.leaving.as_mut().unwrap().since = 1_000 + ALLOCATE_TIMEOUT_MS;
                 eng.handle_input(1_000 + ALLOCATE_TIMEOUT_MS, Input::Timeout);
             }
@@ -11146,6 +11191,31 @@ mod tests {
     }
 
     #[test]
+    fn a_newcomer_has_the_same_relay_connected_to_anew_at_once() {
+        let (mut eng, ..) = group_allocated_engine();
+        let ours = eng.relay_addr;
+        let _ = redials(&mut eng);
+        eng.apply_group_update(2_000, &group_update_with_other(8))
+            .unwrap();
+        assert_eq!(redials(&mut eng), 1);
+        assert_eq!(eng.relay_addr, ours);
+        assert!(eng.take_relay_refresh(), "the call may go on without it");
+        assert!(!eng.is_allocated());
+        eng.relay_reconnected(3_000);
+        let answer = allocate_success(&eng);
+        eng.handle_input(3_100, Input::RelayPacket(&answer));
+        assert!(eng.is_allocated());
+        let _ = redials(&mut eng);
+
+        // Nor for one who leaves.
+        let mut left = group_update("video");
+        left.transaction_id = 9;
+        eng.apply_group_update(4_000, &left).unwrap();
+        assert_eq!(redials(&mut eng), 0);
+        assert!(!eng.take_relay_refresh());
+    }
+
+    #[test]
     fn a_relay_we_stayed_at_that_falls_silent_is_left() {
         let (mut eng, ..) = group_allocated_engine();
         assert!(
@@ -11179,6 +11249,27 @@ mod tests {
     }
 
     #[test]
+    fn whoever_fell_silent_as_a_newcomer_came_is_named_again_with_them() {
+        for silent in [false, true] {
+            let (mut eng, ..) = group_allocated_engine_with_other();
+            eng.last_heard.insert(2, if silent { 0 } else { 10_000 });
+            eng.newcomers.as_mut().unwrap().next = Some(10_000);
+            eng.newcomer_key = None;
+            let _ = redials(&mut eng);
+            eng.name_newcomers_again(10_000);
+            let packet = match eng.outbox.pop_front() {
+                Some(Output::Transmit(packet)) => packet,
+                other => panic!("no list: {other:?}"),
+            };
+            let the_other = stun::create_wasm_group_receiver_subscriptions(&[2]);
+            let named = packet
+                .windows(the_other.len())
+                .any(|window| window == the_other);
+            assert_eq!(named, !silent);
+        }
+    }
+
+    #[test]
     fn leaving_out_the_only_other_says_so_in_the_list() {
         let (mut eng, ..) = group_allocated_engine();
         let senders = [0x40, 0x25];
@@ -11190,7 +11281,7 @@ mod tests {
     }
 
     #[test]
-    fn a_newcomer_is_left_out_for_a_moment_and_named_again_without_a_new_connection() {
+    fn a_newcomer_is_left_out_for_a_moment_and_named_again() {
         let (mut eng, _epoch, ..) = group_allocated_engine_with_other();
         // Their key is in: it settles, and the relay answers the list the roster brought.
         eng.handle_input(10, Input::Timeout);
@@ -11203,10 +11294,13 @@ mod tests {
             |packet: &[u8], list: &[u8]| packet.windows(list.len()).any(|window| window == list);
         let mut lists = Vec::new();
         for now in (10 + NEWCOMER_SETTLES_MS..12_000).step_by(100) {
+            eng.last_heard.insert(2, now);
             eng.handle_input(now, Input::Timeout);
             while let Some(output) = eng.outbox.pop_front() {
                 match output {
-                    Output::ReconnectRelay(_) => panic!("the others would be lost to us"),
+                    Output::ReconnectRelay(_) => {
+                        panic!("a later connection would lose us the others")
+                    }
                     Output::Transmit(packet)
                         if stun::stun_message_type(&packet) == Some(stun::MSG_ALLOCATE_REQUEST) =>
                     {
@@ -11506,6 +11600,10 @@ mod tests {
         update.participants[1].devices.push(second_device);
         eng.apply_group_update(2, &update).unwrap();
         eng.apply_group_raw_epoch(8, &epoch).unwrap();
+        // The connection made anew for them, answered.
+        let answer = allocate_success(&eng);
+        eng.handle_input(1, Input::RelayPacket(&answer));
+        let _ = drain(&mut eng);
 
         let mut peer_audio = group_peer_audio(&epoch);
         eng.handle_input(
