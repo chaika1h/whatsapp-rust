@@ -5,12 +5,13 @@
 //! means no allocation refresh, so the last usable relay is carried across roster-only updates.
 
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use wacore_binary::Jid;
 
 use crate::types::group_call::{
-    GROUP_CALL_MAX_PARTICIPANTS, GroupCallDevice, GroupCallParticipant, GroupCallUpdate,
-    ScreenShare, ScreenShareState, WaitingRoom,
+    GROUP_CALL_MAX_PARTICIPANTS, GroupCallDevice, GroupCallParticipant, GroupCallRelay,
+    GroupCallUpdate, ScreenShare, ScreenShareState, WaitingRoom,
 };
 
 /// Result of applying an authoritative group or waiting-room update.
@@ -573,22 +574,21 @@ pub(crate) fn group_device_is_local(
                 .is_some_and(|pn| device.jid.is_same_user_as(pn)))
 }
 
-/// Whether a roster's relay block is usable for media: a valid warp tag width, a non-empty key and
-/// token, and an endpoint with a parseable IPv4 and a non-zero port.
-///
-/// Pure validation, so the control plane can reject an unusable relay snapshot with the engine off.
-/// The engine's richer form additionally derives the allocate material; this checks everything that
-/// can make a snapshot invalid without touching crypto.
-pub(crate) fn validate_group_relay_update(update: &GroupCallUpdate) -> Result<(), ()> {
-    use crate::voip_control::relay_parse::WEB_CLIENT_RELAY_PORT;
+/// Where an endpoint is, when it has an IPv4 address.
+pub fn endpoint_socket_addr(
+    endpoint: &crate::types::group_call::GroupCallRelayEndpoint,
+) -> Option<SocketAddr> {
+    let ip = endpoint.ipv4.as_deref()?.parse::<Ipv4Addr>().ok()?;
+    Some(SocketAddr::new(IpAddr::V4(ip), endpoint.port?))
+}
 
-    let Some(relay) = update.relay.as_ref() else {
-        return Ok(());
-    };
-    let warp_mi_tag_len = relay.warp_mi_tag_len.unwrap_or(4);
-    if !(1..=20).contains(&warp_mi_tag_len) || relay.key.is_empty() {
-        return Err(());
-    }
+/// The endpoint our media goes through: the `current` one for as long as it is offered. The order
+/// of the list changes with who is in the call, and the others stay where they are: at the first
+/// of the new list we were sent nothing of them.
+pub fn get_group_media_relay_endpoint(
+    relay: &GroupCallRelay,
+    current: Option<SocketAddr>,
+) -> Option<&crate::types::group_call::GroupCallRelayEndpoint> {
     let usable = |endpoint: &&crate::types::group_call::GroupCallRelayEndpoint| {
         !endpoint.is_fna
             && endpoint.ipv4.is_some()
@@ -598,15 +598,45 @@ pub(crate) fn validate_group_relay_update(update: &GroupCallUpdate) -> Result<()
                 .get(endpoint.token_id as usize)
                 .is_some_and(|token| !token.is_empty())
     };
-    let endpoint = relay
+    relay
         .endpoints
         .iter()
         .filter(usable)
-        .find(|endpoint| endpoint.port == Some(WEB_CLIENT_RELAY_PORT))
+        .find(|endpoint| current.is_some() && endpoint_socket_addr(endpoint) == current)
+        .or_else(|| {
+            relay.endpoints.iter().filter(usable).find(|endpoint| {
+                endpoint.port == Some(crate::voip_control::relay_parse::WEB_CLIENT_RELAY_PORT)
+            })
+        })
         .or_else(|| relay.endpoints.iter().find(usable))
-        .ok_or(())?;
+}
+
+/// A few letters to tell relays apart by in a log, which don't say where they are.
+pub fn relay_mark(relay: SocketAddr) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in relay.to_string().bytes() {
+        hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    }
+    format!("{:04x}", (hash >> 16) ^ (hash & 0xffff))
+}
+
+/// Whether a roster's relay block is usable for media: a valid warp tag width, a non-empty key and
+/// token, and an endpoint with a parseable IPv4 and a non-zero port.
+///
+/// Pure validation, so the control plane can reject an unusable relay snapshot with the engine off.
+/// The engine's richer form additionally derives the allocate material; this checks everything that
+/// can make a snapshot invalid without touching crypto.
+pub(crate) fn validate_group_relay_update(update: &GroupCallUpdate) -> Result<(), ()> {
+    let Some(relay) = update.relay.as_ref() else {
+        return Ok(());
+    };
+    let warp_mi_tag_len = relay.warp_mi_tag_len.unwrap_or(4);
+    if !(1..=20).contains(&warp_mi_tag_len) || relay.key.is_empty() {
+        return Err(());
+    }
+    let endpoint = get_group_media_relay_endpoint(relay, None).ok_or(())?;
     let ipv4 = endpoint.ipv4.as_deref().ok_or(())?;
-    ipv4.parse::<std::net::Ipv4Addr>().map_err(|_| ())?;
+    ipv4.parse::<Ipv4Addr>().map_err(|_| ())?;
     Ok(())
 }
 

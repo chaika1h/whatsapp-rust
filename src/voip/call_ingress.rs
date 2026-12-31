@@ -12,19 +12,24 @@ use log::{debug, warn};
 use wacore::message_processing::EncType;
 use wacore::messages::MessageUtils;
 use wacore::stanza::call::{
-    TERMINATE_REASON_GROUP_CALL_ENDED, TERMINATE_REASON_TIMEOUT, VideoStateParams,
-    build_video_state, elsewhere_outcome, parse_call_stanza,
+    RelayLatencyParams, TERMINATE_REASON_GROUP_CALL_ENDED, TERMINATE_REASON_TIMEOUT,
+    TransportParams, VideoStateParams, build_relay_latency, build_transport, build_video_state,
+    elsewhere_outcome, parse_call_stanza,
 };
 use wacore::stanza::group_call::build_call_control_ack;
 use wacore::types::call::VideoState;
 use wacore::types::call::{
     CallAction, CallActionTag, CallEndedElsewhere, IncomingCall, MissedCall, MissedReason,
 };
-use wacore::types::group_call::{GroupCallEncRekey, ScreenShareState, WaitingRoom};
+use wacore::types::group_call::{
+    GroupCallEncRekey, GroupCallRelay, GroupCallUpdate, ScreenShareState, WaitingRoom,
+};
 use wacore::voip_control::CallEvent;
 use wacore::voip_control::control::VideoControl;
-use wacore::voip_control::group::GroupStateApply;
-use wacore_binary::{Jid, NodeRef, Server};
+use wacore::voip_control::group::{
+    GroupStateApply, endpoint_socket_addr, get_group_media_relay_endpoint, relay_mark,
+};
+use wacore_binary::{Jid, Node, NodeRef, Server};
 use zeroize::Zeroizing;
 
 use super::direct::DirectCallHost;
@@ -33,6 +38,7 @@ use super::direct_ingress::{
     authorize_answer, canonical_call_identity, is_call_service_sender, learn_offer_identity,
     reject_is_device_busy, routed_call_sender, send_offer_receipt,
 };
+use super::facade::send_caller_call_signal_host;
 use crate::client::CallError;
 use crate::handlers::call::pending_offers::{
     stale_claim_key, stale_notice_outcome, stale_offer_enc_bytes,
@@ -323,6 +329,29 @@ pub(crate) async fn ingest_stanza_observed(
         call.action.call_id(),
         call.from.observe()
     );
+    if let Some(report) = &call.relay_latency
+        && host.call_registry().is_group_call(call.action.call_id())
+    {
+        let sender = routed_call_sender(&call);
+        let place = host
+            .call_registry()
+            .group_state(call.action.call_id())
+            .and_then(|group| {
+                group
+                    .snapshot()?
+                    .participants
+                    .iter()
+                    .flat_map(|participant| &participant.devices)
+                    .find(|device| device.jid == sender)?
+                    .pid
+            });
+        let relays: Vec<_> = report
+            .entries
+            .iter()
+            .map(|entry| (reported_relay_mark(&entry.address), entry.latency.rtt_ms()))
+            .collect();
+        log::info!("voip group: place {place:?} says of its relays (mark, ms): {relays:?}");
+    }
     let is_offer = matches!(call.action, CallAction::Offer { .. });
     let is_offer_notice = matches!(call.action, CallAction::OfferNotice { .. });
     // An offer is stale when the server marked it `is_call_ended`, or once it waited 30 s or more
@@ -1232,6 +1261,63 @@ async fn answer_group_rekey(
     }
 }
 
+/// The devices that are in the call, as its roster has them.
+fn connected_devices(update: &GroupCallUpdate) -> std::collections::HashSet<Jid> {
+    update
+        .participants
+        .iter()
+        .filter(|participant| participant.is_connected())
+        .flat_map(|participant| &participant.devices)
+        .map(|device| device.jid.clone())
+        .collect()
+}
+
+fn reported_relay_mark(address: &[u8]) -> Option<String> {
+    let [a, b, c, d, high, low] = *address else {
+        return None;
+    };
+    let port = u16::from_be_bytes([high, low]);
+    Some(relay_mark(
+        (std::net::Ipv4Addr::new(a, b, c, d), port).into(),
+    ))
+}
+
+/// What says in the call which relay our media goes to: WhatsApp Web sends a `<relaylatency>` and a
+/// `<transport>` to the call itself each time somebody comes in. In a direct call a relay nobody
+/// was told of doesn't carry the other side's media to us (#1098).
+fn group_relay_announcement(update: &GroupCallUpdate, relay: &GroupCallRelay) -> Option<[Node; 2]> {
+    let endpoint = get_group_media_relay_endpoint(relay, None)?;
+    let std::net::SocketAddr::V4(address) = endpoint_socket_addr(endpoint)? else {
+        return None;
+    };
+    let mut address_bytes = address.ip().octets().to_vec();
+    address_bytes.extend_from_slice(&address.port().to_be_bytes());
+    let call = Jid::new(&update.call_id, Server::Call);
+    log::info!(
+        "voip group: telling the call that we are at relay {}",
+        relay_mark(address.into())
+    );
+    Some([
+        build_relay_latency(&RelayLatencyParams {
+            call_id: &update.call_id,
+            to: &call,
+            call_creator: &update.call_creator,
+            latency_ms: endpoint.rtt_ms.unwrap_or(40),
+            relay_name: &endpoint.relay_name,
+            address_bytes: &address_bytes,
+            devices: &[],
+        }),
+        build_transport(&TransportParams {
+            call_id: &update.call_id,
+            to: &call,
+            call_creator: &update.call_creator,
+            p2p_cand_round: None,
+            transport_message_type: Some("3"),
+            relay_te: None,
+        }),
+    ])
+}
+
 pub(crate) async fn apply_group_control(
     host: &Arc<dyn DirectCallHost>,
     call: &IncomingCall,
@@ -1262,6 +1348,13 @@ pub(crate) async fn apply_group_control(
             let had_local_request = registry
                 .video_states(&update.call_id, generation)
                 .is_some_and(|(local, _)| local.is_upgrade_request());
+            let (before, had_relay) = registry
+                .group_state_if_current(&update.call_id, generation)
+                .and_then(|group| {
+                    let snapshot = group.snapshot()?;
+                    Some((connected_devices(snapshot), snapshot.relay.is_some()))
+                })
+                .unwrap_or_default();
             let (applied, roster) = registry
                 .apply_group_update_if_current_with_roster(update.as_ref().clone(), generation);
             match applied {
@@ -1279,6 +1372,16 @@ pub(crate) async fn apply_group_control(
                         );
                         return false;
                     };
+                    let relay = update
+                        .relay
+                        .as_ref()
+                        .filter(|_| {
+                            !had_relay
+                                || connected_devices(&committed)
+                                    .iter()
+                                    .any(|device| !before.contains(device))
+                        })
+                        .cloned();
                     if !registry.send_group_update_if_current(
                         &update.call_id,
                         generation,
@@ -1290,6 +1393,13 @@ pub(crate) async fn apply_group_control(
                         );
                         registry.remove_if_current(&update.call_id, generation);
                         return false;
+                    }
+                    if let Some([latency, transport]) =
+                        relay.and_then(|relay| group_relay_announcement(update, &relay))
+                    {
+                        let id = &update.call_id;
+                        send_caller_call_signal_host(host, latency, "group relaylatency", id).await;
+                        send_caller_call_signal_host(host, transport, "group transport", id).await;
                     }
                     if had_local_request
                         && registry
@@ -1506,7 +1616,7 @@ async fn decrypt_group_epoch_with_answer(
     sender: &Jid,
 ) -> (
     Result<Zeroizing<Vec<u8>>, GroupEpochDecryptError>,
-    Option<wacore_binary::Node>,
+    Option<Node>,
 ) {
     let result = decrypt_group_epoch(host, rekey, sender).await;
     let answer = match &result {
@@ -1534,7 +1644,7 @@ async fn decrypt_group_epoch_with_answer(
 async fn send_enc_rekey_answer(
     host: &dyn DirectCallHost,
     rekey: &GroupCallEncRekey,
-    answer: Option<wacore_binary::Node>,
+    answer: Option<Node>,
 ) {
     if let Some(answer) = answer
         && let Err(error) = host.send_node(answer).await
@@ -1766,5 +1876,100 @@ impl Drop for PromotedVideoRollback<'_> {
                 .send_video_ctl(self.call_id, self.generation, VideoControl::Disable);
         }
         self.registry.reset_video(self.call_id, self.generation);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wacore::types::group_call::GroupCallRelayEndpoint;
+
+    #[test]
+    fn a_group_is_told_of_our_relay_as_whatsapp_web_tells_it() {
+        let endpoint = |name: &str, is_fna: bool, last: u8| {
+            GroupCallRelayEndpoint::builder()
+                .relay_id(0)
+                .token_id(0)
+                .auth_token_id(1)
+                .relay_name(name.to_string())
+                .rtt_ms(23)
+                .is_fna(is_fna)
+                .ipv4(format!("203.0.113.{last}"))
+                .port(3478)
+                .build()
+        };
+        let relay = GroupCallRelay::builder()
+            .uuid("TEST-RELAY".to_string())
+            .participant_uuid("TEST-PARTICIPANT".to_string())
+            .attribute_padding(false)
+            .key(vec![7; 16])
+            .tokens(vec![vec![9; 16]])
+            .endpoints(vec![
+                endpoint("inbound-only", true, 6),
+                endpoint("test-relay", false, 7),
+                endpoint("another", false, 8),
+            ])
+            .build();
+        let creator = Jid::new("111111111111111", Server::Lid);
+        let update = GroupCallUpdate::builder()
+            .call_id("TOLD-CALL".to_string())
+            .call_creator(creator.clone())
+            .transaction_id(2)
+            .media("audio".to_string())
+            .connected_limit(32)
+            .joinable(true)
+            .av_upgradable(true)
+            .rekey_requested(false)
+            .participants(Vec::new())
+            .build();
+
+        let [latency, transport] =
+            group_relay_announcement(&update, &relay).expect("a relay to tell of");
+        for (node, action) in [(&latency, "relaylatency"), (&transport, "transport")] {
+            let node = node.as_node_ref();
+            assert_eq!(
+                node.attrs().optional_string("to").as_deref(),
+                Some("TOLD-CALL@call")
+            );
+            let action = node.get_optional_child(action).expect("the action");
+            let mut attrs = action.attrs();
+            assert_eq!(
+                attrs.optional_string("call-id").as_deref(),
+                Some("TOLD-CALL")
+            );
+            assert_eq!(attrs.optional_jid("call-creator"), Some(creator.clone()));
+        }
+
+        let latency = latency.as_node_ref();
+        let te = latency
+            .get_optional_child("relaylatency")
+            .and_then(|action| action.get_optional_child("te"))
+            .expect("the relay");
+        assert_eq!(
+            te.attrs().optional_string("relay_name").as_deref(),
+            Some("test-relay"),
+            "the one our media goes to"
+        );
+        assert_eq!(
+            te.attrs().optional_string("latency").as_deref(),
+            Some("33554455")
+        );
+        assert_eq!(
+            te.content_bytes(),
+            Some(&[203, 0, 113, 7, 0x0d, 0x96][..]),
+            "its address"
+        );
+
+        let transport = transport.as_node_ref();
+        let transport = transport.get_optional_child("transport").unwrap();
+        assert_eq!(
+            transport
+                .attrs()
+                .optional_string("transport-message-type")
+                .as_deref(),
+            Some("3")
+        );
+        let net = transport.get_optional_child("net").expect("the network");
+        assert!(net.attrs().optional_string("protocol").is_none());
     }
 }

@@ -56,6 +56,9 @@ use super::session::{
 use super::sframe::{SframeIn, SframeSession};
 use super::{ssrc, stun};
 use crate::types::group_call::{GroupCallRelay, GroupCallUpdate};
+use crate::voip_control::group::{
+    endpoint_socket_addr, get_group_media_relay_endpoint, relay_mark,
+};
 use crate::voip_control::{VideoFecConfig, VideoOrientation};
 use wacore_binary::Jid;
 use zeroize::Zeroize;
@@ -1765,10 +1768,17 @@ impl CallEngine {
         if advances_relay && let Some(relay) = update.relay.as_ref() {
             let offered = |endpoint: &crate::types::group_call::GroupCallRelayEndpoint| {
                 let ours = endpoint_socket_addr(endpoint) == Some(self.relay_addr);
-                (endpoint.relay_id, endpoint.port, endpoint.is_fna, ours)
+                let mark = endpoint_socket_addr(endpoint).map(relay_mark);
+                (
+                    endpoint.relay_id,
+                    mark,
+                    endpoint.port,
+                    endpoint.is_fna,
+                    ours,
+                )
             };
             log::info!(
-                "voip group: relays offered (which, port, inbound only, ours now): {:?}",
+                "voip group: relays offered (which, mark, port, inbound only, ours now): {:?}",
                 relay.endpoints.iter().map(offered).collect::<Vec<_>>()
             );
         }
@@ -2248,10 +2258,14 @@ impl CallEngine {
         });
         if let Some(group) = self.group.as_ref() {
             log::info!(
-                "voip group: places {:?}, changed: {subscriptions_changed}; the relay's address \
-                 changed: {}, its token: {}, its key: {}; media under the key of word {:?}, asked \
+                "voip group: places {:?}, changed: {subscriptions_changed}; at relay {:?}, going to \
+                 {:?}; the relay's address changed: {}, its token: {}, its key: {}; media under the key of word {:?}, asked \
                  for {:?}",
                 group.registry.active_pids(),
+                relay_mark(self.relay_addr),
+                relay_refresh
+                    .as_ref()
+                    .map(|refresh| relay_mark(refresh.relay_addr)),
                 relay_refresh
                     .as_ref()
                     .is_some_and(|refresh| refresh.relay_addr != self.relay_addr),
@@ -5305,44 +5319,6 @@ fn prepare_group_relay_refresh(
         integrity_key,
         warp_mi_tag_len,
     }))
-}
-
-fn endpoint_socket_addr(
-    endpoint: &crate::types::group_call::GroupCallRelayEndpoint,
-) -> Option<SocketAddr> {
-    let ip = endpoint.ipv4.as_deref()?.parse::<Ipv4Addr>().ok()?;
-    Some(SocketAddr::new(IpAddr::V4(ip), endpoint.port?))
-}
-
-/// The endpoint our media goes through: the `current` one for as long as it is offered. The order
-/// of the list changes with who is in the call, and the others stay where they are: at the first
-/// of the new list we were sent nothing of them.
-fn get_group_media_relay_endpoint(
-    relay: &GroupCallRelay,
-    current: Option<SocketAddr>,
-) -> Option<&crate::types::group_call::GroupCallRelayEndpoint> {
-    let usable = |endpoint: &&crate::types::group_call::GroupCallRelayEndpoint| {
-        !endpoint.is_fna
-            && endpoint.ipv4.is_some()
-            && endpoint.port.is_some_and(|port| port != 0)
-            && relay
-                .tokens
-                .get(endpoint.token_id as usize)
-                .is_some_and(|token| !token.is_empty())
-    };
-    relay
-        .endpoints
-        .iter()
-        .filter(usable)
-        .find(|endpoint| current.is_some() && endpoint_socket_addr(endpoint) == current)
-        .or_else(|| {
-            relay
-                .endpoints
-                .iter()
-                .filter(usable)
-                .find(|endpoint| endpoint.port == Some(super::relay_parse::WEB_CLIENT_RELAY_PORT))
-        })
-        .or_else(|| relay.endpoints.iter().find(usable))
 }
 
 fn group_relay_allocate_material(

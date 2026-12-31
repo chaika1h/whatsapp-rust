@@ -2445,6 +2445,91 @@ mod tests {
 
     #[cfg(feature = "voip-control")]
     #[tokio::test]
+    async fn a_group_is_told_of_our_relay_when_somebody_comes_in_and_not_when_they_leave() {
+        use std::sync::atomic::Ordering;
+        use wacore::types::group_call::{
+            GroupCallDevice, GroupCallParticipant, GroupCallRelay, GroupCallRelayEndpoint,
+        };
+
+        let (client, sent) = make_sending_client_with_failure_after(None).await;
+        let registry = client.call_registry();
+        let call_id = "TOLD-GROUP";
+        let creator = fake_caller_lid();
+        let person = |jid: &Jid, pid: u32| {
+            let mut device = GroupCallDevice::new(jid.with_device(1));
+            device.pid = Some(pid);
+            let mut participant = GroupCallParticipant::new(jid.clone(), vec![device]);
+            participant.state = Some("connected".to_string());
+            participant
+        };
+        let snapshot = |transaction: u32, people: Vec<GroupCallParticipant>| {
+            let relay = GroupCallRelay::builder()
+                .transaction_id(transaction)
+                .uuid("relay".to_string())
+                .participant_uuid("participant".to_string())
+                .attribute_padding(false)
+                .key(b"relay-key".to_vec())
+                .tokens(vec![vec![1]])
+                .endpoints(vec![
+                    GroupCallRelayEndpoint::builder()
+                        .relay_id(0)
+                        .token_id(0)
+                        .auth_token_id(0)
+                        .relay_name("relay-1".to_string())
+                        .is_fna(false)
+                        .ipv4("203.0.113.7".to_string())
+                        .port(3478)
+                        .build(),
+                ])
+                .build();
+            GroupCallUpdate::builder()
+                .call_id(call_id.to_string())
+                .call_creator(creator.clone())
+                .transaction_id(transaction)
+                .media("audio".to_string())
+                .connected_limit(32)
+                .joinable(true)
+                .av_upgradable(true)
+                .rekey_requested(false)
+                .participants(people)
+                .relay(relay)
+                .build()
+        };
+        let newcomer = Jid::new("222222222222222", Server::Lid);
+        let mut session = wacore::voip_control::CallSession::new_outgoing(
+            call_id,
+            creator.clone(),
+            creator.clone(),
+        );
+        session.group = Some(snapshot(1, vec![person(&creator, 0)]));
+        let generation = registry
+            .insert_group_checked(session)
+            .expect("group session");
+        let (control_tx, _control_rx) = async_channel::unbounded();
+        assert!(registry.set_group_control_sender(call_id, generation, Some(4), control_tx));
+
+        for (transaction, people, told) in [
+            (2, vec![person(&creator, 0), person(&newcomer, 1)], 2),
+            (3, vec![person(&creator, 0)], 2),
+            (4, vec![person(&creator, 0), person(&newcomer, 1)], 4),
+        ] {
+            let mut call = IncomingCall::new_for_test(
+                creator.clone(),
+                format!("TOLD-GROUP-{transaction}"),
+                wacore::time::from_secs(1_766_847_151_i64).expect("valid ts"),
+                CallAction::GroupUpdate {
+                    update: Box::new(snapshot(transaction, people)),
+                },
+            );
+            call.participant = Some(creator.with_device(1));
+            assert!(apply_group_control(&client, &call, generation).await);
+            assert_eq!(sent.load(Ordering::SeqCst), told, "word {transaction}");
+        }
+        registry.remove_if_current(call_id, generation);
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
     async fn video_group_promotion_announces_and_enables_pending_direct_video() {
         let client = make_sending_client().await;
         let registry = client.call_registry();

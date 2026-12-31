@@ -1169,7 +1169,7 @@ pub fn build_transport(p: &TransportParams<'_>) -> Node {
         );
     }
     let mut net = NodeBuilder::new("net").attr("medium", "2");
-    if p.transport_message_type != Some("9") {
+    if !matches!(p.transport_message_type, Some("3" | "9")) {
         net = net.attr("protocol", "0");
     }
     children.push(net.build());
