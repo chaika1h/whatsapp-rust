@@ -302,6 +302,18 @@ pub struct WasmGroupStunAllocateRequest<'a> {
 pub fn build_wasm_group_stun_allocate_request(
     request: &WasmGroupStunAllocateRequest<'_>,
 ) -> Vec<u8> {
+    build_group_allocate(request, false)
+}
+
+/// The same, saying so when it names nobody: without a list in it at all the relay may well keep
+/// the one before.
+pub(crate) fn build_group_allocate_with_its_list(
+    request: &WasmGroupStunAllocateRequest<'_>,
+) -> Vec<u8> {
+    build_group_allocate(request, true)
+}
+
+fn build_group_allocate(request: &WasmGroupStunAllocateRequest<'_>, says_nobody: bool) -> Vec<u8> {
     let pids = normalized_pids(request.participant_pids);
     let descriptors = create_wasm_stream_descriptors_from_ssrcs(
         request.stream_ssrcs,
@@ -312,7 +324,7 @@ pub fn build_wasm_group_stun_allocate_request(
         },
     );
     let mut attrs = stun_attr(ATTR_RELAY_TOKEN, request.relay_token);
-    if !pids.is_empty() {
+    if !pids.is_empty() || says_nobody {
         attrs.extend_from_slice(&stun_attr(
             ATTR_SENDER_SUBSCRIPTIONS_V2,
             &create_wasm_group_sender_subscriptions(

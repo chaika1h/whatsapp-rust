@@ -74,8 +74,6 @@ pub use crate::voip_control::VideoInput;
 const SEND_QUEUE_BATCH_CAP: usize = 64;
 const SEND_QUEUE_BYTE_CAP: usize = 2 * 1024 * 1024;
 const RELAY_RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// The same for one that replaces a working connection, which has to be spoken over again soon.
-const RELAY_REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SendBatchKind {
@@ -955,8 +953,6 @@ async fn run_call_with_clock_and_wallclock(
     // taking the lock, and on a healthy call only `rtp_received` and one decode counter ever move.
     let mut published_stats = crate::voip::media_stats::CallMediaStats::default();
 
-    // A new connection to the relay couldn't be made, and is to be tried once more.
-    let mut refresh_failed = false;
     'drive: loop {
         let stats = eng.media_stats();
         if stats != published_stats {
@@ -1144,46 +1140,21 @@ async fn run_call_with_clock_and_wallclock(
             // the fresh Allocate emitted after ReconnectRelay establishes the replacement path.
             sending = InFlightSend::default();
             let current_transport = transport.clone();
-            // One that only replaces a working connection to the same relay may fail: the call
-            // goes on over that one, which the relay keeps for some seconds without a word of us.
-            let refresh = eng.take_relay_refresh();
             let reconnect = current_transport.reconnect(endpoint).fuse();
-            let timeout = rt
-                .sleep(if refresh {
-                    RELAY_REFRESH_TIMEOUT
-                } else {
-                    RELAY_RECONNECT_TIMEOUT
-                })
-                .fuse();
+            let timeout = rt.sleep(RELAY_RECONNECT_TIMEOUT).fuse();
             futures::pin_mut!(reconnect, timeout);
             let reconnect_result = futures::select_biased! {
                 result = reconnect => result,
                 () = timeout => {
-                    if refresh {
-                        log::warn!("voip: the relay wasn't connected anew in time");
-                        refresh_failed = !refresh_failed; eng.relay_refresh_failed(now_ms(), refresh_failed);
-                        timer = Fuse::terminated();
-                        armed_deadline = None;
-                        continue 'drive;
-                    }
                     let _ = publish_engine_event(&channels.events, CallEvent::RelayReconnectTimedOut);
                     close_reason = MediaCloseReason::RelayDisconnected;
                     break 'drive;
                 },
             };
             let Ok((replacement, replacement_events)) = reconnect_result else {
-                if refresh {
-                    log::warn!("voip: the relay wasn't connected anew");
-                    refresh_failed = !refresh_failed;
-                    eng.relay_refresh_failed(now_ms(), refresh_failed);
-                    timer = Fuse::terminated();
-                    armed_deadline = None;
-                    continue 'drive;
-                }
                 close_reason = MediaCloseReason::RelayDisconnected;
                 break 'drive;
             };
-            refresh_failed = false;
             let retired = std::mem::replace(&mut transport, replacement);
             relay_events = replacement_events;
             disconnect_relay_bounded(&*rt, &*retired).await;
@@ -1646,10 +1617,16 @@ async fn run_call_with_clock_and_wallclock(
                 Ok(RelayTransportEvent::Connected) => {}
                 Ok(RelayTransportEvent::Disconnected(reason)) => {
                     log::warn!("voip: relay channel closed: {reason:?}");
+                    if eng.relay_lost(now_ms()) {
+                        continue 'drive;
+                    }
                     close_reason = MediaCloseReason::RelayDisconnected;
                     break 'drive;
                 }
                 Err(_) => {
+                    if eng.relay_lost(now_ms()) {
+                        continue 'drive;
+                    }
                     close_reason = MediaCloseReason::RelayDisconnected;
                     break 'drive;
                 }
@@ -5389,114 +5366,6 @@ mod tests {
             (reconnect_at, engine::PLAYOUT_MS),
             "the first timer after a migration must be a full interval measured from the reconnect"
         );
-    }
-
-    /// A relay that answers every Allocate, connects nobody anew, and is gone after `last_ms`.
-    struct SteadyRelay {
-        clock: Arc<AtomicU64>,
-        events: async_channel::Sender<RelayTransportEvent>,
-        allocates: Mutex<Vec<u64>>,
-        refused: Mutex<Vec<u64>>,
-        last_ms: u64,
-    }
-
-    #[async_trait]
-    impl RelayTransport for SteadyRelay {
-        async fn send(&self, data: Bytes) -> crate::voip::transport::RelayResult<()> {
-            let now = self.clock.load(Ordering::Relaxed);
-            if stun::stun_message_type(&data) == Some(stun::MSG_ALLOCATE_REQUEST) {
-                self.allocates.lock().unwrap().push(now);
-                let mut id = [0u8; 12];
-                id.copy_from_slice(stun::stun_transaction_id(&data).unwrap());
-                let answer =
-                    stun::encode_stun_request(stun::MSG_ALLOCATE_SUCCESS, &id, &[], None, false);
-                let _ = self
-                    .events
-                    .try_send(RelayTransportEvent::PacketReceived(Bytes::from(answer)));
-            }
-            if now >= self.last_ms {
-                let _ = self.events.try_send(RelayTransportEvent::Disconnected(
-                    RelayDisconnectReason::Closed,
-                ));
-            }
-            Ok(())
-        }
-        async fn disconnect(&self) {}
-        async fn reconnect(
-            &self,
-            _endpoint: std::net::SocketAddr,
-        ) -> crate::voip::transport::RelayResult<ReplacementRelay> {
-            self.refused
-                .lock()
-                .unwrap()
-                .push(self.clock.load(Ordering::Relaxed));
-            Err(crate::voip::transport::RelayTransportError::adapter(
-                std::io::Error::other("refused"),
-            ))
-        }
-    }
-
-    #[test]
-    fn a_relay_that_wont_be_connected_anew_for_a_newcomer_leaves_the_call_as_it_was() {
-        const LAST_MS: u64 = 12_000;
-        let clock = Arc::new(AtomicU64::new(0));
-        let (relay_tx, relay_rx) = async_channel::unbounded();
-        let transport = Arc::new(SteadyRelay {
-            clock: clock.clone(),
-            events: relay_tx,
-            allocates: Mutex::default(),
-            refused: Mutex::default(),
-            last_ms: LAST_MS,
-        });
-        let (group_tx, group_rx) = async_channel::unbounded();
-        let mut update = group_update(8, "203.0.113.7", 3478);
-        let newcomer = Jid::new("222222222222222", Server::Lid);
-        let mut device = GroupCallDevice::new(newcomer.clone());
-        device.pid = Some(2);
-        let mut participant = GroupCallParticipant::new(newcomer, vec![device]);
-        participant.state = Some("connected".to_string());
-        update.participants.push(participant);
-        group_tx
-            .try_send(GroupControl::Update(Box::new(update)))
-            .unwrap();
-        group_tx
-            .try_send(GroupControl::RawEpoch(GroupRawEpoch::new(8, vec![8; 32])))
-            .unwrap();
-        let rt: Arc<dyn Runtime> = Arc::new(MigrationRuntime {
-            clock: clock.clone(),
-            arms: Arc::default(),
-            group_tx,
-            migrate_at_ms: u64::MAX,
-            migrated: Arc::default(),
-        });
-        let (_mic_tx, mic_rx) = async_channel::unbounded::<Vec<i16>>();
-        let (spk_tx, _spk_rx) = async_channel::unbounded();
-        let (ev_tx, _ev_rx) = async_channel::unbounded();
-        let mut channels = test_channels(mic_rx, spk_tx, ev_tx);
-        channels.group_ctl = Some(group_rx);
-
-        let drive_transport = transport.clone();
-        drive_bounded(move || {
-            futures::executor::block_on(run_call_with_clock(
-                rt,
-                drive_transport as Arc<dyn RelayTransport>,
-                relay_rx,
-                channels,
-                group_engine(),
-                move || clock.load(Ordering::Relaxed),
-            ));
-        });
-
-        let refused = transport.refused.lock().unwrap().clone();
-        assert_eq!(refused.len(), 2, "and once more: {refused:?}");
-        let after = transport
-            .allocates
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|at| **at > refused[1])
-            .count();
-        assert!(after > 3, "the call goes on over the connection it had");
     }
 
     // Item 2's failure case: the lock-free empty check must never swallow an orientation that is
